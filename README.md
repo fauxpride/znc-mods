@@ -10,3 +10,4 @@ A place to store and share my custom ZNC mods. More info to be added later.
 - [`delayedperform`](./modules/delayedperform/README.md) - a per-network replacement for ZNC’s built-in `perform` module that staggers post-connect commands over time instead of firing them all at once, reducing the risk of server-side throttling.
 - [`missingchans`](./modules/missingchans/README.md) - helps recover missing channel joins after reconnect, especially on networks where you must first authenticate to a bot before joining some channels.
 - [`keepchanbuffersize`](./modules/keepchanbuffersize/README.md) — retains per-channel buffer sizes across fast part/rejoin checks for drones or join spam.
+- [`rdnsguard`](./modules/rdnsguard/README.md) — retries the connection whenever the server fails to resolve your vhost while connecting, so you never show up on IRC with your IP address instead.
