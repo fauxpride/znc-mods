@@ -1,0 +1,5 @@
+/* rdnsguard exports only the module entry point; see the README. */
+{
+    global: ZNCModuleEntry;
+    local: *;
+};
