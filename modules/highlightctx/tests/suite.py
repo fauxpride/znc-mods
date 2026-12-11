@@ -424,6 +424,14 @@ SURFACE_CHANGES = [
         "SetRequireIgnoreDrop on": {"removed": ["Cannot set require_ignore_drop to on"],
                                     "added": ["require_ignore_drop mode set to on"]},
     }),
+    ("0.15.0", {
+        # Help rows that still described max_events as off by default and as
+        # dropping silently, Reset's row that omitted max_event_lines, and
+        # Compact's row, which now also covers the temporary journal file.
+        "Help": {"reworded": ["\x02SetMaxEvents ", "\x02Reset\x0f", "\x02Compact\x0f"]},
+        "Overview": {"reworded": ["Primary commands:", "Persistence strategy:"]},
+        "Status": {"added": ["journal write failures since last replay: "]},
+    }),
 ]
 OLDEST_COMMAND_BASELINE = "0.8.0"
 
@@ -1179,6 +1187,7 @@ import casemap  # noqa: E402
 import boundary  # noqa: E402
 import coupling  # noqa: E402
 import numeric  # noqa: E402
+import durability  # noqa: E402
 
 journal_off.install(globals())
 growth.install(globals())
@@ -1188,6 +1197,7 @@ casemap.install(globals())
 boundary.install(globals())
 coupling.install(globals())
 numeric.install(globals())
+durability.install(globals())
 
 
 def run_casemap():
@@ -1235,6 +1245,20 @@ def run_coupling():
 def run_numeric():
     for fn in NUMERIC:
         if ONLY and fn.__name__ not in ONLY and "num" not in ONLY:
+            continue
+        print("  running", fn.__name__)
+        try:
+            fn()
+        except Exception:
+            check(fn.__name__, "no exception", False, traceback.format_exc())
+        finally:
+            for z in list(open_zncs):
+                finish(z)
+
+
+def run_durability():
+    for fn in DURABILITY:
+        if ONLY and fn.__name__ not in ONLY and "dur" not in ONLY:
             continue
         print("  running", fn.__name__)
         try:
@@ -1330,6 +1354,7 @@ if __name__ == "__main__":
     run_boundary()
     run_coupling()
     run_numeric()
+    run_durability()
     by = {}
     for scn, name, ok, det in results:
         by.setdefault(scn.split("_v0")[0], [0, 0])

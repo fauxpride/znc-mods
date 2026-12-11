@@ -2,7 +2,7 @@
 
 Detached-only highlight context capture for ZNC, with its own live per-channel history, durable active-event journaling, replay into `*highlightctx`, and optional `ignore_drop` integration.
 
-Current module version in source: **0.14.1**. See [CHANGELOG](./CHANGELOG.md) for per-release notes and [TESTING](./TESTING.md) for the test suite.
+Current module version in source: **0.15.0**. See [CHANGELOG](./CHANGELOG.md) for per-release notes and [TESTING](./TESTING.md) for the test suite.
 
 ---
 
@@ -291,7 +291,27 @@ It lives under the module save path returned by ZNC.
 
 ### Durability behavior
 
-The implementation uses append/replace patterns with `fsync()` and parent-directory syncing so that journal mutations are intended to be durable on disk, not just buffered in userspace.
+Journal records are made durable with `fsync()` before the operation that produced them returns, not left buffered in userspace.
+
+Since 0.15.0 the records of one operation are written together: everything a single incoming message produces (a `B`, `A`, `X`, `C`, `F` or `D` record, often several) goes out with one `write()` and one `fsync()`, and the same holds for a command, an attach, and a load. The parent directory is synced only when a directory entry changes: when an append creates the journal, and after a compaction renames its temp file or a file is removed. The bytes on disk are exactly what appending each record on its own produced; only the number of system calls differs. Up to 0.14.1 every record cost a file `fsync` and a directory `fsync`, so a line that extended an event cost 4 and a capped extension 6.
+
+If a journal write fails, the module keeps going from memory and counts the failure. The count and the last error are reported at the top of your next replay and in `Status`, and are kept in NV, so they survive a restart even when the events they concern did not:
+
+```text
+note: 3 journal write(s) failed since the last replay (last error: No space left on device), so some highlight context was not saved to disk. ...
+```
+
+### Journal file handling
+
+Since 0.15.0:
+
+- every open of the journal, its temp file and the module directory uses `O_CLOEXEC`, so no child process inherits them, and file opens use `O_NOFOLLOW`, so a symlink at either path is never followed
+- appends and the load-time read accept only a regular file; a FIFO at the path cannot block ZNC
+- compaction writes `highlightctx.journal.tmp` and renames it over the journal. The temp file is unlinked first and created with `O_EXCL`, so neither a symlink nor a stale file at that name is written through, and its permissions never reach the journal. If the rewrite fails, the temp file is removed, so no partial copy of message text is left behind. A stale temp file from a crash is removed at load
+- a journal that exists but cannot be read at load (permissions, a directory or symlink at the path, a read error) is **not** treated as missing. The module suspends journal writes for the session, so the file is never overwritten, and keeps events in memory only. The load message, `Status` and every replay name the error, and `Compact` and `ClearPending` write nothing. Fix the file and reload the module (`UpdateMod highlightctx`) to recover its events. Up to 0.14.1 such a journal counted as empty and was replaced by the first compaction
+- a journal whose last line is incomplete, because a crash cut the final write short, is rewritten at load. Otherwise the next append would join the fragment and be unreadable at the following load. If that rewrite fails, the next append starts on a fresh line
+
+Planting a symlink or FIFO at these paths needs write access to the module's `0700` data directory, which only the ZNC user has. These are defence in depth, not fixes for an externally reachable hole.
 
 ### Journal compaction
 
@@ -307,6 +327,8 @@ Internal constants in the source:
 - the trigger point itself is `max(512, 2 x lines written by the last compaction)`, recomputed after every successful compaction
 
 See [Compaction and large pending queues](#compaction-and-large-pending-queues) for why the trigger point is derived rather than fixed.
+
+A compaction asked for by `max_event_age` expiry runs when the current operation ends (since 0.15.0). Expiry can happen while an event is finishing inside the loop that feeds open events, and the open-event list is only consistent again once that loop is done. Up to 0.14.1 the rewrite ran on the spot and could record the expiring event as still open, so a restart before the next compaction brought it back and it was expired a second time. A successful compaction also discards any records still waiting to be written, since the rewritten file already represents them.
 
 ### Disabling the journal
 
@@ -324,7 +346,7 @@ Other properties worth knowing:
 
 - **The setting persists** in NV storage like the other settings, so reloading the module without arguments keeps it. Re-enable with `journal=on`.
 - **`Reset` never re-enables it.** Resetting settings to defaults deliberately leaves the journal setting alone, so it cannot silently resume writing highlight context to disk. `Reset` says which mode is in effect.
-- **An existing journal file is left alone**, not read and not deleted. `Status` reports that a leftover file exists, and `Compact` removes it on an explicit request.
+- **An existing journal file is left alone**, not read and not deleted. `Status` reports that a leftover file exists, and `Compact` removes it on an explicit request. Since 0.15.0 the same applies to a leftover `highlightctx.journal.tmp`, which a compaction interrupted in an earlier session can leave holding part of the journal: the load message and `Status` report it, and `Compact` removes it with its own reply.
 - **`Status` shows the active mode** and the journal path in both modes.
 
 This is a privacy and disk-hygiene control rather than a performance one. The most common reason to want it is that the journal persists real message text under the ZNC data directory, where it can reach backups and VPS snapshots; see [What it captures](#what-it-captures).
@@ -366,7 +388,7 @@ Pending events are otherwise kept until you replay them, however old they are.
 
 The default is **off**, because the module exists to tell you what you missed, and discarding that by default would defeat it. If you are away for months, nothing expires unless you ask for it.
 
-Set it when the concern is retention rather than size: with journaling on, pending events are message text sitting on disk. `max_event_age=30d` drops anything older than 30 days without replaying it. Expiry runs at load, as traffic arrives, and immediately before replay.
+Set it when the concern is retention rather than size: with journaling on, pending events are message text sitting on disk. `max_event_age=30d` drops anything older than 30 days without replaying it. Expiry runs at load, as traffic arrives, and immediately before replay, and is followed by a compaction that removes the expired text from the journal.
 
 ### Drops are always reported
 
@@ -739,8 +761,10 @@ Shows current state, including:
 - number of pending finalized events
 - `max_event_lines` and `max_event_age`
 - events dropped since the last replay, split by cause
-- whether journaling is enabled or disabled, and — when disabled and a leftover journal file exists — a note naming its size
+- whether journaling is enabled, disabled, or enabled but suspended for this session because the journal could not be read at load (with the error)
 - journal path
+- journal write failures since the last replay, with the last error when there were any (since 0.15.0)
+- when journaling is disabled, a note for each leftover file — the journal, and since 0.15.0 its temp file — naming its size
 
 While capture is paused for `ignore_drop`, `Status` adds a note starting `note: capture is PAUSED` that names the cause (not loaded, or loaded after `highlightctx`) and the fix. When `auto` mode is unarmed but `ignore_drop` is loaded, `Status` explains that the cause is hook-order position and points you to `Rearm` and the module-reload / `znc.conf` reorder workarounds.
 
@@ -848,11 +872,13 @@ When `Rearm` disarms an armed `auto` mode, capture resumes **without** `ignore_d
 
 Rewrites the durable journal to the minimum current representation.
 
-With `journal=off`, there is nothing to compact, so `Compact` instead removes a journal file left over from an earlier session and reports how many bytes it deleted. If no such file exists, it says so and does nothing.
+With `journal=off`, there is nothing to compact, so `Compact` instead removes a journal file left over from an earlier session and reports how many bytes it deleted, and since 0.15.0 does the same, with a second reply line, for a leftover `highlightctx.journal.tmp`. If neither exists, it says so and does nothing.
+
+While journal writes are suspended because the journal could not be read at load, `Compact` does not touch the file and says why.
 
 ### `ClearPending`
 
-Clears all open and pending events, clears volatile state, and compacts the journal. With `journal=off`, nothing is written to disk and the reply says so.
+Clears all open and pending events, clears volatile state, and compacts the journal. With `journal=off`, or while journal writes are suspended, nothing is written to disk and the reply says so.
 
 This is useful for cleanup and testing.
 
@@ -963,10 +989,10 @@ The module ships with a live-ZNC test suite under [`tests/`](./tests/), which ru
 Typical build command from the source header:
 
 ```text
-znc-buildmod highlightctx8.cpp
+znc-buildmod highlightctx.cpp
 ```
 
-This should produce `highlightctx8.so` for ZNC module loading. If you prefer a shorter module name (`highlightctx` instead of `highlightctx8`), rename the source file to `highlightctx.cpp` before building.
+This produces `highlightctx.so` for ZNC module loading. No extra `CXXFLAGS` or `LDFLAGS` are needed.
 
 ### Updating in place
 
@@ -1047,6 +1073,7 @@ The module hooks:
 - `OnChanActionMessage`
 - `OnClientAttached`
 - `OnClientDetached`
+- `OnModCommand` — the stock dispatch, wrapped so that a command's journal writes are flushed once when it finishes (since 0.15.0)
 
 That means capture happens from the real live message stream as it passes through the three `OnChan*` hooks.
 
@@ -1201,7 +1228,7 @@ When a non-self line highlights your nick, the sender is not on the nick/mask ex
 For every later eligible line in the same channel (regardless of sender — excluded senders still feed existing open events):
 
 - each open event for that channel receives the line in its `after` vector
-- a durable journal `after` record is appended
+- a journal `after` record is queued; all records for the message are written and synced together when its handling ends
 - if the line is a qualifying trigger, the newest open event is extended and a durable journal `X` record is appended (see [Overlapping highlights (extension)](#overlapping-highlights-extension))
 - once `after.size() >= after_target`, the event is finalized
 
@@ -1214,7 +1241,7 @@ Finalization:
 - moves it into the pending list
 - appends a durable finalize record
 
-If `max_events` is enabled and the pending count exceeds the cap, the oldest pending events are marked delivered and dropped, and a counter is incremented so the drop can be reported at the next replay. Expiry by `max_event_age` runs at the same point, plus at load and as traffic arrives.
+If `max_events` is enabled and the pending count exceeds the cap, the oldest pending events are marked delivered and dropped, and a counter is incremented so the drop can be reported at the next replay. Expiry by `max_event_age` runs at the same point, plus at load and as traffic arrives. The compaction that follows an expiry is deferred to the end of the current operation; see [Journal compaction](#journal-compaction).
 
 ### Replay output path
 
@@ -1244,7 +1271,6 @@ Formatting helpers include:
 - UTC `HH:MM:SS` formatting
 - inline replay body formatting by message type
 - IRC text sanitization for raw replay
-- IRC message-tag value escaping
 
 ### Journal encoding
 
@@ -1253,6 +1279,7 @@ The journal format uses a compact line-oriented record model with operations inc
 - `B` → begin event
 - `A` → append after-line
 - `X` → extend event: the `after` line at a given zero-based index was an additional trigger (added in 0.9.0)
+- `C` → capped event: `max_event_lines` stopped at least one extension (added in 0.11.0)
 - `F` → finalize event
 - `D` → delivered event
 
@@ -1265,6 +1292,8 @@ Compatibility:
 - With `journal=off` (0.10.0+) no records are written or read at all, and the format is unchanged. A journal written while enabled stays valid and is loaded again if you re-enable it — as long as `Compact` has not removed it in the meantime.
 
 Nick/text and some fields are hex-encoded so the journal can safely represent arbitrary IRC text without relying on raw delimiters being absent.
+
+Number fields hold plain decimal, with a leading `-` only for timestamps. Since 0.15.0 the loader accepts exactly that; a record with a sign or whitespace in a number field, which the module never writes, is ignored like any other malformed record.
 
 On load, the module replays the journal into reconstructed in-memory state:
 
@@ -1279,6 +1308,7 @@ If ZNC or the host dies mid-capture:
 - RAM-only ordinary chatter is lost
 - active highlight events survive if already journaled
 - on the next attach, unfinished recovered events can be replayed as partial
+- a final record cut short by the crash is skipped, and the journal is rewritten at load so that new records do not join it
 
 This is one of the main reasons the module journals active events but not general chatter.
 
@@ -1295,6 +1325,7 @@ The module stores persistent settings via module NV entries, including:
 - `max_event_age_secs`
 - `dropped_by_cap` and `dropped_by_age` — drop counters, cleared once reported at replay
 - `missed_while_paused` — highlights missed while capture was paused for `ignore_drop`, cleared once reported at replay (since 0.14.0)
+- `journal_write_failures` and `journal_last_error` — failed journal writes and the error of the last one, cleared once reported at replay (since 0.15.0; older versions ignore them)
 - `require_ignore_drop_mode`
 - legacy compatibility key `require_ignore_drop`
 - `auto_ignore_drop_armed` — the sticky `auto`-mode armed flag, `1` or `0` (since 0.14.0; older versions ignore it)
@@ -1326,6 +1357,7 @@ Excluded channels and excluded nicks are stored in separate NV keys so 0.7.0 / 0
 - `OnBoot` re-checks arming automatically for modules loaded from `znc.conf`. For modules loaded dynamically via `LoadMod`, `OnBoot` is not called by ZNC, so `Rearm` (or an explicit reload) is the path to reassert the armed state.
 - `ReplayNow` and attach both finalize open events as partial before replaying.
 - `ClearPending` is destructive for current event state and should be used intentionally.
+- A journal that cannot be read at load suspends journal writes until the module is reloaded; events are then kept in memory only. Every replay says so.
 - `Reset` clears both channel and nick/mask exclusions, but leaves pending/open events intact.
 
 ### Known limitation: highlights at the moment of disconnect

@@ -341,7 +341,7 @@ def install(ns):
 
     def nb_version_marker():
         """The module reports 0.13.0 or later, the release that introduced
-        these matching rules. (idc_version_marker pins the current release.)"""
+        these matching rules. (dur_version_marker pins the current release.)"""
         scn = "nb_version_marker"
         z = mk(scn, V090, load="before=1 after=1")
         c = z.client()

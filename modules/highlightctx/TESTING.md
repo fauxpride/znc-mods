@@ -22,12 +22,15 @@ Everything lives under [`tests/`](./tests/), self-contained within the module:
 | `boundary.py` | Nick-boundary and formatting scenarios (`nb_*`). |
 | `coupling.py` | `ignore_drop` coupling scenarios (`idc_*`). |
 | `numeric.py` | Numeric input scenarios (`num_*`). |
+| `durability.py` | Journal durability and I/O-hardening scenarios (`dur_*`). |
+| `fsshim.c` | `LD_PRELOAD` shim used by `durability.py` to observe and fail the module's journal syscalls. Compiled by the suite. |
 
 ---
 
 ## Requirements
 
-- ZNC and `znc-buildmod`. 0.14.0 and 0.14.1 were exercised against ZNC 1.10.3 built with GCC 13.3 and, separately, with GCC 11.5; earlier releases also against 1.9.0 and 1.9.1.
+- ZNC and `znc-buildmod`. 0.15.0 was exercised against ZNC 1.10.3 (built from source with VPS1's feature set: IPv6, SSL, DNS threads, no charset, i18n or Argon2), with the module built by GCC 13.3 and, for the symbol checks, GCC 11.5. 0.14.0 and 0.14.1 were exercised against the same ZNC with GCC 13.3 and, separately, GCC 11.5; earlier releases also against 1.9.0 and 1.9.1.
+- A C compiler (`cc`, or `$CC`) for the `dur_*` scenarios, which build `fsshim.c` into `$HX_ROOT/fsshim.so` once per run. `znc-buildmod` already needs one.
 - An unprivileged user named `znctest`. ZNC delays startup by 30 seconds when run as root, so the harness launches it through `setpriv`.
 - Privileges sufficient to `chown` scratch directories to that user.
 - Python 3. No third-party packages.
@@ -71,10 +74,11 @@ python3 suite.py
 | `HX_ROOT` | `/tmp/hx` | Scratch root for per-scenario ZNC data directories. |
 | `ZNC_PRELOAD` | unset | `LD_PRELOAD` value for sanitizer runs. |
 | `ASAN_OPTIONS`, `UBSAN_OPTIONS` | unset | Passed through to the ZNC process. |
+| `CC` | `cc` | C compiler for `fsshim.c`. |
 
 ### Selecting scenarios
 
-Pass scenario names, or a group prefix (`reg`, `ext`, `jo`, `gc`, `cmp`, `sym`, `cm`, `nb`, `idc`, `num`):
+Pass scenario names, or a group prefix (`reg`, `ext`, `jo`, `gc`, `cmp`, `sym`, `cm`, `nb`, `idc`, `num`, `dur`):
 
 ```sh
 python3 suite.py gc                    # growth-control scenarios only
@@ -100,6 +104,8 @@ V080=... V090=... python3 suite.py
 ```
 
 After each scenario the suite scans that ZNC instance's log for sanitizer output and fails the run on a hit.
+
+The `dur_*` scenarios append `fsshim.so` after `ZNC_PRELOAD`, so the sanitizer runtimes stay first in `LD_PRELOAD` as they must.
 
 A clean sanitizer run proves nothing unless the plumbing is known to work. Verify it by injecting a deliberate fault into a throwaway copy of the source — an out-of-bounds write, or a leaked allocation with `detect_leaks=1` — and confirming the suite reports it.
 
@@ -214,6 +220,29 @@ Against a baseline older than 0.14.1, the suite also asserts that the baseline w
 
 The scenarios were checked against two mutant builds of 0.14.1: the parser reverted to `ToUInt`, and the natural-size sum computed in 32 bits. Each fails the scenarios aimed at it.
 
+### `dur_*` — journal durability and I/O hardening
+
+0.15.0 changed how the journal is written without changing what is written. These scenarios check both halves: the system calls the module makes, and the bytes and replays that result.
+
+**The shim.** `fsshim.c` is preloaded into ZNC for most of these scenarios. For every call on a path under the module's data directory it logs `open` (with flags), `write`, `fsync`, `unlink` and `rename`, resolving descriptors through `/proc/self/fd`. While a flag file named by `HXSHIM_FAIL_FLAG` exists, writes to matching journal files fail with `ENOSPC` (optionally after writing half the buffer, to leave a torn line) and `fsync` on them fails with `EIO`. The log is opened on first use, so the `setpriv` wrapper, which runs as root, never creates it.
+
+- **`fsync` batching** (`dur_one_fsync_per_message`). `before=1 after=2 max_event_lines=5`, one line at a time: a line outside any event, a trigger that creates the journal, an extending trigger, a capped extension, and the finishing line. The baseline makes 1+1, 2+2, 3+3 and 2+2 file and directory `fsync` calls. The build under test makes exactly one write and one file `fsync` per message, plus one directory `fsync` for the message that created the file. At attach it makes only the compaction's temp-file `fsync` and directory `fsync`, because the queued `D` record is made redundant by that compaction. The journal is byte-identical to the baseline's and holds `B A X A X C A F`.
+- **Byte-for-byte equivalence** (`dur_batch_equivalence`). 1600 seeded lines across four channels: text, notice and action, self lines, decorated mentions, an excluded channel and nick, `max_events=6` so events are shed, `max_event_lines=12` so extensions are capped, and a SIGKILL restart after line 900. The journals of both builds are compared at 17 checkpoints and must be identical. The scenario also asserts that the journal was compacted while detached, that `X` and `C` records occurred, and that replays and drop notes are identical. `max_event_age` stays off here, because its compaction is the one place where 0.15.0 deliberately writes different, equivalent bytes.
+- **Open flags** (`dur_open_flags`). Every open of the journal, temp file and directory has `O_CLOEXEC`, file opens have `O_NOFOLLOW`, temp-file opens have `O_CREAT|O_EXCL`, and the load-time read is an `open()` with `O_NOFOLLOW`.
+- **Temp-file attacks and leftovers** (`dur_tmp_symlink_not_followed`, `dur_stale_tmp_permissions`, `dur_stale_tmp_removed_at_load`). A symlink at the temp path is replaced, not written through; the baseline truncated its target and renamed the link over the journal. A stale `0644` temp file does not make the journal `0644`, as it did in the baseline. A stale temp file is removed at load, and its content is not loaded.
+- **Failed writes** (`dur_failed_compaction_removes_tmp`, `dur_append_failure_reported`, `dur_failure_status_line`). A compaction whose temp-file write fails half-way leaves no temp file; the baseline left message text in it. Failures are counted in NV before any replay, reported once at the next replay with the error text, and cleared. With failed appends the event still replays from memory; after a SIGKILL it is gone, as in the baseline, but the failure is still reported. `Status` shows the count and the last error while attached.
+- **Unreadable journal** (`dur_unreadable_journal_not_overwritten`, `dur_journal_path_not_a_file`). A mode-`000` journal, a directory and a symlink at the journal path each suspend journal writes: the load message names the error, `Status` and the replay say so, capture continues in memory, `Compact` and `ClearPending` write nothing, and the file is untouched. After `chmod 600` and `UpdateMod`, the original event is recovered. The baseline replaced the unreadable file and lost the event.
+- **Torn last line** (`dur_torn_tail_rewritten`, `dur_torn_tail_newline_fallback`). A journal ending in half a record is rewritten at load, and an event captured afterwards survives a SIGKILL restart; with the baseline it was lost. If the load-time rewrite is made to fail, the next append starts on a new line, both events still survive, and the failed rewrite is reported.
+- **Compaction timing** (`dur_expired_event_not_resurrected`, `dur_legacy_overlap_compaction`). An event already older than `max_event_age` when it finishes leaves an empty journal and is reported as `1 expired` after a SIGKILL restart; the baseline journaled it as open (`B, A, A`) and reported `2 expired`. A hand-made journal with three open events on one channel, as 0.8.0 could write, recovers the surviving event with its context; the baseline brought it back as `before=0, after=0/5` and also replayed an expired event.
+- **`journal=off` leftovers** (`dur_journal_off_tmp_leftover`). A leftover temp file, alone or with a leftover journal, is reported at load and in `Status` and removed by `Compact` with its own reply; a second `Compact` has nothing to do. The baseline ignored it.
+- **Format compatibility** (`dur_upgrade_downgrade`, `dur_strict_journal_numbers`). A journal with pending, open, extended and capped events written by either build is recovered by the other exactly as the baseline recovers its own. Hand-made records with a sign or whitespace in a number field, which the baseline accepted, are ignored; plain records, including negative timestamps, load as before.
+- **Differential command surface** (`dur_settings_vocabulary`, `dur_load_arg_vocabulary`, `dur_exclusion_commands`). The parsers behind the settings were consolidated, so these feed both builds the same input and require identical output: 6 setting commands × 34 values (every on/off spelling, case, signs, tabs, units, overflow) with `Status` after each group, then `Reset`; 40 load-argument strings through `UnloadMod`/`LoadMod`, with `Status` after each successful load; and 29 exclusion commands covering channel prefixes, RFC 1459 variants, masks, duplicates and indexes. Version numbers and per-scenario paths are normalised, and the one new `Status` line is excluded.
+- **Text and markers** (`dur_nul_in_command_line`, `dur_help_and_overview_text`, `dur_version_marker`). ZNC ends a command line at a NUL byte, so both builds store `AddExclude bad\0nick` as `bad`. The help rows state the real defaults, the `Reset` row matches what `Reset` prints, and Overview lists every setting command. The version marker is pinned.
+
+Contrasts with the baseline apply to a baseline older than 0.15.0. With a newer baseline, `dur_one_fsync_per_message` asserts that the baseline makes the same calls, and the other contrasts are skipped.
+
+The scenarios were checked against 14 mutant builds of 0.15.0, one per change: the directory synced on every append, batching disabled, compaction not deferred, the temp file kept after a failed rewrite, the temp file reused with `O_TRUNC`, no torn-tail rewrite, a read error treated as a missing journal, failures not counted, queued records not discarded after a compaction, the lenient number parser restored, the stale temp file kept at load, the temp file ignored by `Compact` with `journal=off`, `O_NOFOLLOW` dropped from appends, and the old help text restored. Each fails the scenarios aimed at it.
+
 ### `sym_*` — symbol hygiene
 
 These inspect the built `.so` with `nm` rather than running ZNC.
@@ -244,6 +273,8 @@ Scenarios that depend on baseline-specific behaviour gate on `baseline_version()
 - **No concurrency testing.** ZNC is single-threaded for module hooks, so the suite makes no attempt to race attach against capture.
 - **No IRCv3 beyond `server-time`.** Other capabilities, and message tags generally, are untested.
 - **Timing.** Wall-clock comparisons are deliberately avoided: the fake server feeds lines serially, so the harness dominates and any timing figure would be meaningless. Performance claims should be made with a purpose-built benchmark, not this suite.
-- **Journal write volume beyond compaction.** The `cmp_*` scenarios cover how often the journal is rewritten, but not the per-append `fsync` cost, which is inherent to the durability design and is not measured here.
+- **`fsync` cost is counted, not timed.** The `dur_*` scenarios count `write` and `fsync` calls through the shim. How long those calls take depends on the disk and is not measured.
+- **The shim sees libc entry points only.** Opens that glibc makes internally, such as `fopen()` in the baseline's journal read, do not pass through it, which is why `dur_open_flags` asserts the baseline's append flags rather than its read.
+- **Simulated failures.** Disk-full and I/O errors are injected by the shim rather than produced by a full or failing filesystem, and the AppArmor profile used on VPS1 is not part of the test environment.
 - **Character encodings.** Non-UTF-8 and mixed-encoding channel traffic is not covered. Nick matching treats bytes above `0x7F` as word boundaries, as it always has; a nick adjacent to non-ASCII letters is tested in one direction only (`tim-ș`).
 - **Channel-name casemapping end to end.** ZNC resolves channel names with ASCII case-insensitivity before the module sees them, so a case-equivalent channel spelling cannot be delivered to the module in a test. The `cm_*` scenarios cover the module's own folding, not ZNC's routing.
