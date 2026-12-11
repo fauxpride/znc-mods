@@ -6,6 +6,69 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.0] — 2026-12-11
+
+Hardens the journal's file handling, cuts the `fsync` calls per message to one, and fixes a compaction-timing bug that could bring an expired event back after a restart. The journal format and settings are unchanged. Command output changes only in one new `Status` line and corrected help text.
+
+### Fixed
+
+* **An expired event could come back after a restart.** When an event had already outlived `max_event_age` by the time it finished collecting its `after` lines (in a quiet channel, for instance), it was expired at once, and the journal was compacted at that moment. That compaction ran inside the loop that feeds open events, while the event was still listed as open, so the rewritten journal recorded it as an open event with all its message text. In memory it was gone. A restart before the next compaction (normally your next attach) loaded it again, and it was expired and counted a second time. Until then its text also stayed on disk, which defeats `max_event_age` as a retention control. This was reachable with a single open event whenever `max_event_age` was set (0.11.0 and later).
+
+  A compaction requested in the middle of an operation now runs when the operation ends, after the open-event list is consistent again.
+
+  Verified on ZNC 1.10.3 with identical traffic and a SIGKILL restart: 0.14.1 left `B, A, A` for the expired event in the journal and reported `2 expired` at the next replay; 0.15.0 left an empty journal and reported `1 expired`.
+
+* **Events from an old journal could lose their context.** Only a journal written by 0.8.0 or earlier can hold several open events on one channel. When one line finished two of them, and both expired, the second compaction ran while the list was half rewritten and journaled a moved-from copy of the surviving event, with no `before` or `after` lines. After a restart that event came back without its context, and an expired event came back and was replayed. The same fix covers it. Verified with a hand-made three-event journal: 0.14.1 replayed `#2 (partial, before=0, after=0/5)` and the expired `#3`; 0.15.0 replayed `#2 (partial, before=1, after=1/5)` with its context, and nothing else.
+
+* **A journal that existed but could not be read was overwritten.** Any failure to open the journal at load (permissions, an AppArmor denial, a directory at the path) counted as "no journal", so the module started empty and its first compaction replaced the file, destroying the events it held. Now the module suspends journal writes for the session instead. The load message, `Status`, and every replay say so and name the error. `Compact` and `ClearPending` write nothing. Once the file is fixed, reloading the module recovers its events. A read error part-way through the file is detected too.
+
+* **A torn last line could swallow the next record.** If a crash cut the journal's last write short, the next append was written directly after the fragment, on the same line. The first record after the restart, usually an event's `B` record, was then unreadable at the following load, and that whole event was lost. A journal whose last line is incomplete is now rewritten at load. If that rewrite fails, the next append starts on a new line instead.
+
+* **A failed compaction left a partial copy of message text behind.** If writing `highlightctx.journal.tmp` failed part-way (for example on a full disk), the temp file stayed in place indefinitely. With `journal=off`, `Compact` did not remove it and `Status` did not mention it. The temp file is now removed when a rewrite fails, and any stale one is removed at load. With `journal=off`, the load message and `Status` report a leftover temp file, and `Compact` removes it with its own reply.
+
+* **Journal write failures were never reported.** The only warning, for a failed `B` record, was printed while no client was attached, which is the only time capture runs, so ZNC dropped it. Every other append and compaction failure was ignored. Failures are now counted, with the last error, and reported at the next replay:
+
+  ```text
+  note: 3 journal write(s) failed since the last replay (last error: No space left on device), so some highlight context was not saved to disk. ...
+  ```
+
+  `Status` shows the running count. Like the drop counters, it is stored in NV, so it survives a restart and is reported even when the events it concerns were lost.
+
+* **Help text contradicted the defaults.** The `SetMaxEvents` row said `off` was the default and that drops were silent. The default has been 100 since 0.11.0, and drops have been reported since then. The `Reset` row said `max_events=disabled` and left out `max_event_lines`. Overview's command list left out `SetMaxEventLines` and `SetMaxEventAge`. Defaults are now kept in one place in the source, which the member initialisers, `Reset`, its reply and both help rows all use.
+
+* **The NUL check on nick masks could never fire.** `MakeNickExclude` scanned a `c_str()` copy, which ends at the first NUL. It now scans the whole value, as the README describes. ZNC itself ends a command line at a NUL, so no mask with a NUL can arrive from a client; this matters only for input from elsewhere.
+
+### Changed
+
+* **One write and one `fsync` per message.** Every journal record used to be written with its own open, write, `fsync` of the file, and `fsync` of the directory. A line in a channel with an open event cost 2 `fsync` calls, a line that extended an event 4, a capped extension 6, and a finishing line 4. All of it ran in ZNC's single thread, and anyone in the channel could drive it by repeating your nick. The records of one message, command, attach or load are now collected and written together, with one `fsync`. The directory is synced only when a directory entry changes: when the journal is created, and after a rename or unlink. The bytes written are the same. `dur_batch_equivalence` compares the journals of both versions at 17 checkpoints over 1600 mixed lines, including a SIGKILL restart and shed events, and finds them byte-identical.
+* **File hardening.** Every journal, temp-file and directory open uses `O_CLOEXEC`, and file opens use `O_NOFOLLOW`. Appends and the load-time read accept only a regular file. The temp file is unlinked and recreated with `O_EXCL`, so a symlink or stale file at that name is never written through and its permissions never reach the journal.
+* **`Status`** adds `journal write failures since last replay: <n>`, with the last error when non-zero. When journaling is suspended it says why, and with `journal=off` it reports a leftover temp file as well as a leftover journal.
+* **Refactoring without behaviour change.** The on/off vocabulary, the four numeric caps (parsing, storage, load arguments, commands) and the `max_events` shedding loop are each implemented once. `EnforceMaxEvents()` saves the drop counter once per call instead of once per dropped event. Compaction serialises open and pending events through one helper. Journal numbers are parsed by strict helpers that accept exactly what the module writes. `Status` and `Rearm` share their `ignore_drop` diagnostic lines. Character classes are explicit ASCII instead of locale-dependent `isalnum`. Saved settings are read with the strict parser 0.14.1 introduced for input. Unused `EscapeMsgTagValue` and a one-line wrapper are removed, and `m_ignore_drop_present_on_module_load` is renamed `m_ignore_drop_ahead_at_last_check`. Every place that has always cut a value at an embedded NUL now does so through one named helper.
+* **`reg_commands`** records this release's command-output changes in `SURFACE_CHANGES`. `num_version_marker` now accepts any version from 0.14.1 on, and `dur_version_marker` pins the current one.
+* **Version marker bumped** from `highlightctx 0.14.1` to `highlightctx 0.15.0`.
+
+### Added
+
+* **Durability tests** (`tests/durability.py`, group `dur`), with `tests/fsshim.c`, a small `LD_PRELOAD` shim the suite compiles to observe the module's journal syscalls and make journal writes fail on demand. They cover `fsync` and write counts per message, open flags, symlinks and stale files at the temp-file path, failed appends and rewrites, unreadable journals, torn last lines, both compaction-timing bugs, `journal=off` temp-file handling, upgrade and downgrade between 0.14.1 and 0.15.0, strict journal number parsing, and differential checks of every setting command, load argument and exclusion command against the baseline. See [TESTING](./TESTING.md#dur_--journal-durability-and-io-hardening).
+
+### Security
+
+* **Less work for anyone who can mention you.** The `fsync` calls a channel can trigger are cut from up to 6 per message to 1.
+* **Defence in depth on the journal files.** A symlink or FIFO planted at the journal or temp-file path is no longer followed, written through or blocked on, and journal descriptors are not inherited by child processes. Planting one needs write access to the module's `0700` data directory, which only the ZNC user has, so this closes no hole reachable from outside.
+* **`max_event_age` keeps its promise.** Expired message text is now removed from disk by the compaction that follows the expiry, instead of surviving as a resurrected open event.
+* **No silent data loss.** A journal that cannot be read is preserved rather than replaced, and failed writes are reported.
+
+### Compatibility
+
+* **No journal format change.** Upgrading and downgrading between 0.14.1 and 0.15.0 recover the same events in both directions. Records with a sign or whitespace in a number field, which the module never writes, are now ignored rather than loaded.
+* **A symlinked journal now suspends journaling.** If you deliberately replaced `highlightctx.journal` with a symlink, the module refuses it, says so at load and in `Status`, and keeps events in memory only. Use a regular file.
+* **Two NV keys are added**, `journal_write_failures` and `journal_last_error`. Earlier versions ignore them.
+* **Command output.** `Status` gains one line. The `SetMaxEvents`, `Reset` and `Compact` help rows and two Overview paragraphs are reworded. With `journal=off`, `Compact` may print a second line for the temp file. All other replies are unchanged, which is checked against 0.14.1 for 204 setting commands, 40 load-argument strings and 29 exclusion commands.
+* **AppArmor.** The module now unlinks `highlightctx.journal.tmp` before each compaction and at load, besides creating and renaming it as before. A profile that grants write access to the module's data directory already covers this. After deploying, check the audit log for denials on that path.
+* **`/znc updatemod highlightctx` works.** The 0.15.0 builds made with GCC 11.5 and GCC 13.3 define no `STB_GNU_UNIQUE` symbol.
+
+---
+
 ## [0.14.1] — 2026-10-19
 
 Numbers too large for a count or an index were silently wrapped around instead of rejected.

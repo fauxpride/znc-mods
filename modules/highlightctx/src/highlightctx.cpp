@@ -98,6 +98,28 @@
 // - An ignore_drop instance loaded at user scope (possible with ignore_drop
 //   1.1.0 and earlier) dispatches before every network module, so it counts as
 //   ahead of us.
+//
+// Journal I/O (since 0.15.0):
+// - Records produced while handling one message, command or attach are
+//   collected and written with a single write() and fsync() when that
+//   operation ends (JournalBatch). The bytes on disk are the same as when each
+//   record was appended on its own; only the number of fsync calls changes.
+// - The parent directory is fsynced only when an append created the journal,
+//   and after a rename or unlink, i.e. when a directory entry changed.
+// - A compaction requested in the middle of an operation (by max_event_age
+//   expiry) runs when the operation ends, never while FeedOpenEvents or
+//   FinalizeAllOpenAsPartial is part-way through the open-event list. A
+//   successful compaction discards the records still waiting to be written,
+//   because the rewritten file already represents them.
+// - Every open uses O_NOFOLLOW and O_CLOEXEC. The compaction temp file is
+//   unlinked and recreated with O_EXCL, and removed again if the rewrite
+//   fails, so no partial copy of message text is left behind.
+// - Failed journal writes are counted and reported at the next replay and in
+//   Status, like dropped events. A journal that exists but cannot be read at
+//   load suspends journal writes for the session instead of being overwritten
+//   by the first compaction.
+// - A journal whose last line is incomplete (a write torn by a crash) is
+//   rewritten at load, so the next append does not join that line.
 
 #include <znc/znc.h>
 #include <znc/Modules.h>
@@ -131,8 +153,17 @@
 
 namespace {
 
-static const char* kModVersion = "highlightctx 0.14.1";
+static const char* kModVersion = "highlightctx 0.15.0";
 static const char* kJournalName = "highlightctx.journal";
+static const char* kJournalTmpSuffix = ".tmp";
+
+// Compiled-in defaults. Used by the member initialisers, Reset, and the help
+// and Reset texts, so the three can no longer disagree.
+static const unsigned int kDefaultBefore = 8;
+static const unsigned int kDefaultAfter = 8;
+static const unsigned int kDefaultMaxEvents = 100;
+static const unsigned int kDefaultMaxEventLines = 100;
+static const long long kDefaultMaxEventAgeSecs = 0;
 // Floor for the compaction trigger. The effective trigger point is derived
 // from what the last compaction actually achieved (see m_compact_at), because
 // comparing against a fixed constant rewrites the journal on every appended
@@ -154,11 +185,6 @@ static const char* ignore_mode_to_storage(ERequireIgnoreMode mode) {
     return "off";
 }
 
-static CString ignore_mode_to_cstring(ERequireIgnoreMode mode) {
-    return ignore_mode_to_storage(mode);
-}
-
-// Accepts the same on/off vocabulary as the other boolean-ish settings.
 // Decimal conversion for the module's own strings.
 //
 // This deliberately avoids std::to_string. In some libstdc++ versions (seen
@@ -184,13 +210,25 @@ static std::string dec_str(T v) {
     return std::string(buf);
 }
 
+// The words every setting accepts for "off" and "on". `v` must already be
+// lower-cased; callers keep their own trimming, so each command accepts
+// exactly what it accepted before these were shared.
+static bool is_off_word(const CString& v) {
+    return v == "off" || v == "no" || v == "false" || v == "disable" || v == "disabled";
+}
+
+static bool is_on_word(const CString& v) {
+    return v == "on" || v == "yes" || v == "true" || v == "enable" || v == "enabled";
+}
+
+// Boolean settings: the words above plus 0 and 1.
 static bool parse_on_off(const CString& s, bool& out) {
     CString v = s.AsLower().Trim_n();
-    if (v == "0" || v == "off" || v == "no" || v == "false" || v == "disable" || v == "disabled") {
+    if (v == "0" || is_off_word(v)) {
         out = false;
         return true;
     }
-    if (v == "1" || v == "on" || v == "yes" || v == "true" || v == "enable" || v == "enabled") {
+    if (v == "1" || is_on_word(v)) {
         out = true;
         return true;
     }
@@ -202,7 +240,7 @@ static bool parse_on_off(const CString& s, bool& out) {
 static bool parse_duration_secs(const CString& s, long long& out) {
     CString v = s.AsLower().Trim_n();
     if (v.empty()) return false;
-    if (v == "0" || v == "off" || v == "no" || v == "false" || v == "disable" || v == "disabled") {
+    if (v == "0" || is_off_word(v)) {
         out = 0;
         return true;
     }
@@ -244,16 +282,12 @@ static CString format_duration_secs(long long secs) {
 }
 
 static bool parse_ignore_mode(const CString& s, ERequireIgnoreMode& out) {
-    CString v = s.AsLower().Trim_n();
-    if (v == "0" || v == "off" || v == "no" || v == "false" || v == "disable" || v == "disabled") {
-        out = ERequireIgnoreMode::Off;
+    bool on = false;
+    if (parse_on_off(s, on)) {
+        out = on ? ERequireIgnoreMode::On : ERequireIgnoreMode::Off;
         return true;
     }
-    if (v == "1" || v == "on" || v == "yes" || v == "true" || v == "enable" || v == "enabled") {
-        out = ERequireIgnoreMode::On;
-        return true;
-    }
-    if (v == "auto") {
+    if (s.AsLower().Trim_n() == "auto") {
         out = ERequireIgnoreMode::Auto;
         return true;
     }
@@ -275,6 +309,59 @@ static bool parse_uint_cstr(const CString& s, unsigned int& out) {
     }
     out = static_cast<unsigned int>(n);
     return true;
+}
+
+// A cap that can also be switched off: one of the off words (0 included via
+// the number) or an unsigned int. `v` is used as given apart from
+// lower-casing for the word check, so each caller decides on trimming.
+static bool parse_cap_or_off(const CString& v, unsigned int& out) {
+    if (is_off_word(v.AsLower())) {
+        out = 0;
+        return true;
+    }
+    return parse_uint_cstr(v, out);
+}
+
+// Journal fields. The module writes plain decimal only, so these accept
+// exactly that: a non-empty run of digits (with a leading '-' for the signed
+// form) that fits the type. strtoull/strtoll, used up to 0.14.1, also took
+// leading whitespace and a sign, and turned "-1" into 2^64-1.
+static bool parse_u64_strict(const std::string& s, unsigned long long& out) {
+    if (s.empty()) return false;
+    unsigned long long n = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        const unsigned long long d = static_cast<unsigned long long>(c - '0');
+        if (n > (ULLONG_MAX - d) / 10) return false;
+        n = n * 10 + d;
+    }
+    out = n;
+    return true;
+}
+
+static bool parse_i64_strict(const std::string& s, long long& out) {
+    const bool neg = !s.empty() && s[0] == '-';
+    unsigned long long mag = 0;
+    if (!parse_u64_strict(neg ? s.substr(1) : s, mag)) return false;
+    const unsigned long long lim = neg ? static_cast<unsigned long long>(LLONG_MAX) + 1ULL
+                                       : static_cast<unsigned long long>(LLONG_MAX);
+    if (mag > lim) return false;
+    if (!neg) {
+        out = static_cast<long long>(mag);
+    } else if (mag == lim) {
+        out = LLONG_MIN;
+    } else {
+        out = -static_cast<long long>(mag);
+    }
+    return true;
+}
+
+// The bytes of `s` up to its first NUL. Several paths (journal encoding,
+// replay sanitising, exclusion folding) have always worked on c_str(), so an
+// embedded NUL ends the value there. This names that behaviour instead of
+// leaving it implicit in std::string(x.c_str()) copies.
+static std::string upto_nul(const CString& s) {
+    return std::string(s.c_str());
 }
 
 static std::string hex_encode(const std::string& in) {
@@ -333,9 +420,14 @@ static std::string join_char(const std::vector<std::string>& parts, char delim) 
     return out;
 }
 
+// ASCII letters and digits. std::isalnum gives the same answer in the C
+// locale ZNC runs in, but would change with the process locale.
+static bool is_ascii_alnum(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
 static bool is_nick_char(char c) {
-    unsigned char u = static_cast<unsigned char>(c);
-    if (std::isalnum(u)) return true;
+    if (is_ascii_alnum(static_cast<unsigned char>(c))) return true;
     switch (c) {
         case '-': case '_': case '[': case ']': case '\\': case '`':
         case '^': case '{': case '}': case '|':
@@ -372,7 +464,7 @@ static std::string rfc1459_fold(const std::string& in) {
 }
 
 static std::string rfc1459_fold(const CString& in) {
-    return rfc1459_fold(std::string(in.c_str()));
+    return rfc1459_fold(upto_nul(in));
 }
 
 // Channel prefix detection. The common IRC channel prefix characters are
@@ -456,7 +548,7 @@ static std::string strip_irc_formatting(const std::string& in) {
 
 static bool has_alnum(const std::string& s, size_t from, size_t to) {
     for (size_t i = from; i < to; ++i) {
-        if (std::isalnum(static_cast<unsigned char>(s[i]))) return true;
+        if (is_ascii_alnum(static_cast<unsigned char>(s[i]))) return true;
     }
     return false;
 }
@@ -505,10 +597,10 @@ static bool contains_nick_highlight(const CString& text, const CString& nick, Is
 // True if `folded` (already RFC 1459-folded) equals, under the same folding,
 // the nick of anyone in `chan` other than `self`. Used only for decorated
 // candidates, so it never runs for an ordinary mention. ZNC keys its nick map
-// case-sensitively, hence the folded scan instead of FindNick().
-static bool is_other_nick_in_chan(const CChan* chan, const CString& self, const std::string& folded) {
+// case-sensitively, hence the folded scan instead of FindNick(). `self_folded`
+// is our own nick, already folded by the caller once per message.
+static bool is_other_nick_in_chan(const CChan* chan, const std::string& self_folded, const std::string& folded) {
     if (!chan) return false;
-    const std::string self_folded = rfc1459_fold(self);
     for (const auto& it : chan->GetNicks()) {
         const CString& n = it.first;
         if (n.size() != folded.size()) continue;
@@ -518,67 +610,108 @@ static bool is_other_nick_in_chan(const CChan* chan, const CString& self, const 
     return false;
 }
 
-static bool ensure_parent_dir_fsync(const std::string& path) {
+// Write all of `data`, retrying on EINTR and short writes.
+static bool write_all(int fd, const std::string& data) {
+    const char* p = data.data();
+    size_t left = data.size();
+    while (left > 0) {
+        ssize_t w = ::write(fd, p, left);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        p += static_cast<size_t>(w);
+        left -= static_cast<size_t>(w);
+    }
+    return true;
+}
+
+// close() and unlink() on an error path, keeping the errno that caused it.
+static void close_keep_errno(int fd) {
+    const int saved = errno;
+    ::close(fd);
+    errno = saved;
+}
+
+static void unlink_keep_errno(const std::string& path) {
+    const int saved = errno;
+    ::unlink(path.c_str());
+    errno = saved;
+}
+
+static bool fsync_parent_dir(const std::string& path) {
     size_t slash = path.find_last_of('/');
     if (slash == std::string::npos) return true;
     std::string dir = path.substr(0, slash);
-    int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) return false;
     bool ok = (::fsync(dfd) == 0);
-    ::close(dfd);
+    close_keep_errno(dfd);
     return ok;
 }
 
-static bool durable_append_line(const std::string& path, const std::string& line) {
-    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
-    if (fd < 0) return false;
-
-    std::string data = line;
-    if (data.empty() || data.back() != '\n') data.push_back('\n');
-
-    const char* p = data.data();
-    size_t left = data.size();
-    while (left > 0) {
-        ssize_t w = ::write(fd, p, left);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            ::close(fd);
-            return false;
-        }
-        p += static_cast<size_t>(w);
-        left -= static_cast<size_t>(w);
+// Open the journal for appending. Never follows a symlink, is never
+// inherited by a child process, and only accepts a regular file; O_NONBLOCK
+// keeps a FIFO planted at the path from blocking ZNC and has no effect on a
+// regular file. `created` says whether this call created the file, which is
+// the only case in which the directory has to be fsynced.
+static int open_for_append(const std::string& path, bool& created) {
+    created = false;
+    const int flags = O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+    int fd = ::open(path.c_str(), flags);
+    if (fd < 0 && errno == ENOENT) {
+        fd = ::open(path.c_str(), flags | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) created = true;
     }
-
-    bool ok = (::fsync(fd) == 0);
-    ::close(fd);
-    if (!ok) return false;
-    return ensure_parent_dir_fsync(path);
+    if (fd < 0) return -1;
+    struct stat st;
+    const bool stat_ok = (::fstat(fd, &st) == 0);
+    if (!stat_ok || !S_ISREG(st.st_mode)) {
+        const int err = stat_ok ? EINVAL : errno;
+        ::close(fd);
+        errno = err;
+        return -1;
+    }
+    return fd;
 }
 
-static bool durable_replace_file(const std::string& path, const std::string& data) {
-    const std::string tmp = path + ".tmp";
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+// Append `data`, which holds one or more complete lines, and fsync it. An
+// append to an existing file changes no directory entry, so the directory is
+// fsynced only when this call created the file. Up to 0.14.1 every record
+// also fsynced the directory.
+static bool durable_append(const std::string& path, const std::string& data) {
+    bool created = false;
+    int fd = open_for_append(path, created);
     if (fd < 0) return false;
-
-    const char* p = data.data();
-    size_t left = data.size();
-    while (left > 0) {
-        ssize_t w = ::write(fd, p, left);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            ::close(fd);
-            return false;
-        }
-        p += static_cast<size_t>(w);
-        left -= static_cast<size_t>(w);
+    if (!write_all(fd, data) || ::fsync(fd) != 0) {
+        close_keep_errno(fd);
+        return false;
     }
-
-    bool ok = (::fsync(fd) == 0);
     ::close(fd);
-    if (!ok) return false;
+    return !created || fsync_parent_dir(path);
+}
 
-    if (::rename(tmp.c_str(), path.c_str()) != 0) return false;
-    return ensure_parent_dir_fsync(path);
+// Atomically replace `path` with `data` through `path`.tmp. Any existing
+// temp file is unlinked first and the new one is created with O_EXCL, so a
+// symlink or a stale file at that name is never written through and its
+// permissions never carry over to the journal. On any failure the temp file
+// is removed, so no partial copy of journal content is left behind.
+static bool durable_replace_file(const std::string& path, const std::string& data) {
+    const std::string tmp = path + kJournalTmpSuffix;
+    if (::unlink(tmp.c_str()) != 0 && errno != ENOENT) return false;
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    if (!write_all(fd, data) || ::fsync(fd) != 0) {
+        close_keep_errno(fd);
+        unlink_keep_errno(tmp);
+        return false;
+    }
+    ::close(fd);
+    if (::rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink_keep_errno(tmp);
+        return false;
+    }
+    return fsync_parent_dir(path);
 }
 
 // Size of an existing regular file, or -1 if it does not exist / is not one.
@@ -591,66 +724,103 @@ static long long file_size_or_missing(const std::string& path) {
 
 static bool remove_file_and_fsync_dir(const std::string& path) {
     if (::unlink(path.c_str()) != 0 && errno != ENOENT) return false;
-    return ensure_parent_dir_fsync(path);
+    return fsync_parent_dir(path);
 }
 
-static bool slurp_lines(const std::string& path, std::vector<std::string>& lines) {
+static CString errno_text(int err) {
+    return CString(std::strerror(err));
+}
+
+enum class EJournalRead {
+    Ok,       // read completely
+    Missing,  // no file at the path
+    Error,    // exists but could not be read; `error` says why
+};
+
+// Read the journal into lines with trailing CR/LF removed. `torn_tail` is
+// set when the last line has no newline, i.e. the final write was cut short.
+// Up to 0.14.1 any open failure, not only a missing file, counted as "no
+// journal", and a read error part-way through went unnoticed.
+static EJournalRead read_journal_lines(const std::string& path, std::vector<std::string>& lines,
+                                       bool& torn_tail, CString& error) {
     lines.clear();
-    FILE* fp = ::fopen(path.c_str(), "rb");
-    if (!fp) return false;
+    torn_tail = false;
+    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT) return EJournalRead::Missing;
+        error = errno_text(errno);
+        return EJournalRead::Error;
+    }
+    struct stat st;
+    if (::fstat(fd, &st) != 0) {
+        error = errno_text(errno);
+        ::close(fd);
+        return EJournalRead::Error;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        error = "not a regular file";
+        ::close(fd);
+        return EJournalRead::Error;
+    }
+    FILE* fp = ::fdopen(fd, "rb");
+    if (!fp) {
+        error = errno_text(errno);
+        ::close(fd);
+        return EJournalRead::Error;
+    }
 
     char* buf = nullptr;
     size_t cap = 0;
     ssize_t n = 0;
     while ((n = ::getline(&buf, &cap, fp)) != -1) {
         std::string line(buf, static_cast<size_t>(n));
+        torn_tail = line.empty() || line.back() != '\n';
         while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
         lines.push_back(line);
     }
+    const bool failed = ::ferror(fp) != 0;
+    const int err = errno;
     if (buf) ::free(buf);
     ::fclose(fp);
-    return true;
+    if (failed) {
+        lines.clear();
+        error = errno_text(err);
+        return EJournalRead::Error;
+    }
+    return EJournalRead::Ok;
 }
 
 static std::string sanitize_irc_text(const CString& in) {
-    std::string out(in.c_str());
+    std::string out = upto_nul(in);
     out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
     out.erase(std::remove(out.begin(), out.end(), '\n'), out.end());
     return out;
 }
 
-static std::string format_iso8601_utc(long long ts_sec) {
+// strftime in UTC, or `fallback` if the time cannot be represented.
+static std::string format_utc(long long ts_sec, const char* fmt, const char* fallback) {
     std::time_t tt = static_cast<std::time_t>(ts_sec);
     struct tm tmv;
 #if defined(_WIN32)
     gmtime_s(&tmv, &tt);
 #else
     if (gmtime_r(&tt, &tmv) == nullptr) {
-        return "1970-01-01T00:00:00.000Z";
+        return fallback;
     }
 #endif
     char buf[64];
-    if (std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S.000Z", &tmv) == 0) {
-        return "1970-01-01T00:00:00.000Z";
+    if (std::strftime(buf, sizeof(buf), fmt, &tmv) == 0) {
+        return fallback;
     }
     return buf;
 }
 
+static std::string format_iso8601_utc(long long ts_sec) {
+    return format_utc(ts_sec, "%Y-%m-%dT%H:%M:%S.000Z", "1970-01-01T00:00:00.000Z");
+}
+
 static std::string format_hms_utc(long long ts_sec) {
-    std::time_t tt = static_cast<std::time_t>(ts_sec);
-    struct tm tmv;
-#if defined(_WIN32)
-    gmtime_s(&tmv, &tt);
-#else
-    if (gmtime_r(&tt, &tmv) == nullptr) {
-        return "00:00:00";
-    }
-#endif
-    char buf[32];
-    if (std::strftime(buf, sizeof(buf), "%H:%M:%S", &tmv) == 0) {
-        return "00:00:00";
-    }
-    return buf;
+    return format_utc(ts_sec, "%H:%M:%S", "00:00:00");
 }
 
 }  // namespace
@@ -679,7 +849,8 @@ class CHighlightCtx : public CModule {
                    "Set the maximum number of messages to collect after a highlight trigger. This is a cap, not a guarantee; if you attach before enough later traffic arrives, the event is replayed as partial. A further highlight inside an open event's after window extends that event by a fresh window of the cap the event started with, instead of starting an overlapping event, subject to max_event_lines.",
                    [this](const CString& sLine) { CmdSetAfter(sLine); });
         AddCommand("SetMaxEvents", "<count|0|off>",
-                   "Set the maximum number of finalized pending events to keep at once. When the cap is reached the oldest event is silently dropped to make room. Use 0 or off to disable the cap entirely (the default).",
+                   CString(CString("Set the maximum number of finalized pending events to keep at once. When the cap is reached the oldest event is dropped to make room, and the drop is reported at the next replay. Default ") +
+                           CString(dec_str(kDefaultMaxEvents)) + ". Use 0 or off to disable the cap entirely."),
                    [this](const CString& sLine) { CmdSetMaxEvents(sLine); });
         AddCommand("SetMaxEventLines", "<count|0|off>",
                    "Set the maximum total captured lines per event (before + trigger + after). This limits extension only: an event always collects the before/after window it started with. 0/off disables the limit.",
@@ -688,7 +859,8 @@ class CHighlightCtx : public CModule {
                    "Drop pending events older than this duration without replaying them. Accepts 30d, 12h, 90m, 3600s, 2w, or off. This is a retention control, not a size control.",
                    [this](const CString& sLine) { CmdSetMaxEventAge(sLine); });
         AddCommand("Reset", "",
-                   "Reset all settings to compiled-in defaults: before=8, after=8, max_events=disabled, require_ignore_drop=auto, all exclusions (channel and nick/mask) cleared. Does not discard pending or open events.",
+                   CString(CString("Reset all settings to compiled-in defaults: ") + DefaultsSummary() +
+                           ". Does not discard pending or open events, and does not change the journal setting."),
                    [this](const CString&) { CmdReset(); });
         AddCommand("AddExclude", "<#channel|nick|mask>",
                    "Exclude a channel, nickname, or nick!ident@host mask from detached highlight capture. Channel exclusions drop the channel entirely (no triggers, no context). Nick/hostmask exclusions are narrower: messages from the excluded sender still appear as context around other triggers, but cannot start a new event. A token starting with a channel prefix character (#, &, +, !) is treated as a channel; anything else is treated as a nick mask. Masks use RFC 1459 case folding and support the * and ? wildcards. A mask with neither ! nor @ matches the sender's nickname only; a mask containing either matches the full nick!ident@host.",
@@ -706,7 +878,7 @@ class CHighlightCtx : public CModule {
                    "Re-check ignore_drop presence and hook-order position without reloading the module. Reports whether strict ignore-aware capture is now armed. Note: if ignore_drop is present but positioned after highlightctx in the module list, Rearm cannot fix hook order on its own; unload and reload highlightctx to move it to the end of the list, or reorder the LoadModule lines in znc.conf for the next restart.",
                    [this](const CString&) { CmdRearm(); });
         AddCommand("Compact", "",
-                   "Rewrite the durable on-disk journal to the minimum representation needed for currently open/pending events. This is usually automatic after replay/clear and when the journal grows large. With journal=off, this instead removes a journal file left over from an earlier session.",
+                   "Rewrite the durable on-disk journal to the minimum representation needed for currently open/pending events. This is usually automatic after replay/clear and when the journal grows large. With journal=off, this instead removes a journal file, and any temporary journal file, left over from an earlier session.",
                    [this](const CString&) { CmdCompact(); });
         AddCommand("ClearPending", "",
                    "Discard all currently pending/open events for this network instance and compact the journal. This is mainly for emergency cleanup/testing.",
@@ -730,19 +902,32 @@ class CHighlightCtx : public CModule {
         TrimAllRings();
         EnsureJournalPath();
         CString journal_note;
-        if (m_journal_enabled) {
-            if (!LoadJournal(sMessage)) return false;
-            ReapplyLineCapOnLoad();
-            ExpireOldPending();
-        } else {
-            // Do not read, write, or delete an existing journal here: leaving
-            // it untouched keeps the opt-out non-destructive, and Compact
-            // removes it on an explicit request.
-            m_journal_line_count = 0;
-            m_compact_at = kCompactThresholdLines;
-            const long long leftover = file_size_or_missing(m_journal_path);
-            if (leftover > 0) {
-                journal_note = " | note: journal=off, but a journal file from an earlier session still exists on disk and is being ignored; run Compact to remove it";
+        {
+            // Any compaction requested while loading runs when this ends.
+            JournalBatch batch(*this);
+            if (m_journal_enabled) {
+                LoadJournal();
+                if (m_journal_suspended) {
+                    journal_note = " | warning: the journal file exists but could not be read (";
+                    journal_note += m_journal_suspend_reason;
+                    journal_note += "), so journal writes are suspended for this session rather than overwrite it. Fix the file, then reload highlightctx. See Status";
+                } else {
+                    RemoveStaleTempFile();
+                    ReapplyLineCapOnLoad();
+                    ExpireOldPending();
+                }
+            } else {
+                // Do not read, write, or delete an existing journal here:
+                // leaving it untouched keeps the opt-out non-destructive, and
+                // Compact removes it on an explicit request.
+                m_journal_line_count = 0;
+                m_compact_at = kCompactThresholdLines;
+                if (file_size_or_missing(m_journal_path) > 0) {
+                    journal_note = " | note: journal=off, but a journal file from an earlier session still exists on disk and is being ignored; run Compact to remove it";
+                }
+                if (file_size_or_missing(JournalTmpPath()) > 0) {
+                    journal_note += " | note: journal=off, but a temporary journal file from an earlier session still exists on disk and is being ignored; run Compact to remove it";
+                }
             }
         }
 
@@ -783,8 +968,17 @@ class CHighlightCtx : public CModule {
     }
 
     void OnClientAttached() override {
+        JournalBatch batch(*this);
         ReplayAndClear(/*manual=*/false);
         ClearVolatileState();
+    }
+
+    // Same dispatch as CModule::OnModCommand, inside a JournalBatch so that a
+    // command's journal writes are flushed once and any compaction it
+    // requests runs after it has finished.
+    void OnModCommand(const CString& sCommand) override {
+        JournalBatch batch(*this);
+        HandleCommand(sCommand);
     }
 
     void OnClientDetached() override {
@@ -874,17 +1068,17 @@ class CHighlightCtx : public CModule {
         bool nick_only{true};     // true = match nick only; false = match full nick!ident@host
     };
 
-    unsigned int m_before_max{8};
-    unsigned int m_after_max{8};
+    unsigned int m_before_max{kDefaultBefore};
+    unsigned int m_after_max{kDefaultAfter};
     // Default since 0.11.0: keep the 100 most recent pending events rather
     // than an unbounded queue. See README for how this value was chosen.
-    unsigned int m_max_events{100};
+    unsigned int m_max_events{kDefaultMaxEvents};
     // 0 = disabled. Maximum total captured lines per event (before + trigger
     // + after). Limits extension only; an event always gets its configured
     // window. Evaluated against the current value, not captured per event.
-    unsigned int m_max_event_lines{100};
+    unsigned int m_max_event_lines{kDefaultMaxEventLines};
     // 0 = disabled. Pending events older than this are dropped unreplayed.
-    long long m_max_event_age_secs{0};
+    long long m_max_event_age_secs{kDefaultMaxEventAgeSecs};
     // Events dropped since the last replay, reported to the user at replay
     // time and in Status so that shedding is never silent.
     unsigned long long m_dropped_by_cap{0};
@@ -893,7 +1087,10 @@ class CHighlightCtx : public CModule {
     // IsCapturePausedForIgnoreDrop), reported and cleared at the next replay.
     unsigned long long m_missed_while_paused{0};
     ERequireIgnoreMode m_require_ignore_mode{ERequireIgnoreMode::Auto};
-    bool m_ignore_drop_present_on_module_load{false};
+    // Whether ignore_drop's hooks ran before ours at the last re-check (OnLoad,
+    // OnBoot, Rearm, SetRequireIgnoreDrop, Reset). Named
+    // m_ignore_drop_present_on_module_load up to 0.14.1.
+    bool m_ignore_drop_ahead_at_last_check{false};
     bool m_auto_ignore_drop_armed{false};
 
     std::set<std::string> m_excluded;                 // channel exclusions, RFC 1459 case-folded
@@ -916,19 +1113,114 @@ class CHighlightCtx : public CModule {
     // neither read at load nor written during operation, so highlight context
     // never touches disk and does not survive an unload or restart.
     bool m_journal_enabled{true};
+    // Set at load when the journal exists but cannot be read. The session
+    // then starts with no recovered events and writes nothing to the journal,
+    // so the unreadable file is never overwritten by a compaction. Cleared
+    // only by reloading the module.
+    bool m_journal_suspended{false};
+    CString m_journal_suspend_reason;
+    // Journal writes (appends and compactions) that failed since the last
+    // replay, and the error of the most recent one. Reported at the next
+    // replay and in Status, like dropped events. Persisted in NV.
+    unsigned long long m_journal_write_failures{0};
+    CString m_journal_last_error;
+
+    // Journal records waiting to be written by the current operation (see
+    // JournalBatch), and how many lines they hold.
+    std::string m_journal_buf;
+    size_t m_journal_buf_lines{0};
+    int m_journal_batch_depth{0};
+    // A compaction was asked for during the current operation; it runs when
+    // the outermost JournalBatch ends.
+    bool m_compact_requested{false};
+    // The journal's last line was found incomplete at load and could not be
+    // rewritten, so the next successful append starts with a newline.
+    bool m_journal_needs_newline{false};
+
+    // Groups the journal writes of one operation (an incoming message, a
+    // command, an attach, a load) into one write() and one fsync(), and runs
+    // a compaction requested during the operation only once the operation
+    // has finished with the open-event list. Nestable; only the outermost
+    // instance flushes.
+    class JournalBatch {
+      public:
+        explicit JournalBatch(CHighlightCtx& mod) : m_mod(mod) { ++m_mod.m_journal_batch_depth; }
+        ~JournalBatch() {
+            if (--m_mod.m_journal_batch_depth == 0) m_mod.EndJournalBatch();
+        }
+        JournalBatch(const JournalBatch&) = delete;
+        JournalBatch& operator=(const JournalBatch&) = delete;
+
+      private:
+        CHighlightCtx& m_mod;
+    };
+
+    // The four numeric caps share parsing, storage and load-argument
+    // handling. Looked up by name rather than kept in a table: a static
+    // local or inline static data member here would be emitted as an
+    // STB_GNU_UNIQUE symbol and stop UpdateMod from working (see dec_str).
+    struct CapSetting {
+        const char* load_key;
+        const char* nv_key;
+        unsigned int CHighlightCtx::*member;
+        bool off_allowed;        // also accepts the off words
+        const char* load_error;  // reply to an invalid load argument
+    };
+
+    static bool LookupCap(const CString& load_key, CapSetting& out) {
+        if (load_key == "before") {
+            out = {"before", "before_max", &CHighlightCtx::m_before_max, false, "Invalid value for before."};
+        } else if (load_key == "after") {
+            out = {"after", "after_max", &CHighlightCtx::m_after_max, false, "Invalid value for after."};
+        } else if (load_key == "max_events") {
+            out = {"max_events", "max_events", &CHighlightCtx::m_max_events, true,
+                   "Invalid value for max_events; use a number or off/0 to disable."};
+        } else if (load_key == "max_event_lines") {
+            out = {"max_event_lines", "max_event_lines", &CHighlightCtx::m_max_event_lines, true,
+                   "Invalid value for max_event_lines; use a number or off/0 to disable."};
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    static bool ParseCap(const CapSetting& cap, const CString& v, unsigned int& out) {
+        return cap.off_allowed ? parse_cap_or_off(v, out) : parse_uint_cstr(v, out);
+    }
+
+    void StoreCap(const CapSetting& cap, unsigned int value) {
+        this->*cap.member = value;
+        SetNV(cap.nv_key, CString(dec_str(value)));
+    }
+
+    // The defaults as Reset reports them, also used in its help text.
+    static CString DefaultsSummary() {
+        CString s = "before=";
+        s += CString(dec_str(kDefaultBefore));
+        s += ", after=";
+        s += CString(dec_str(kDefaultAfter));
+        s += ", max_events=";
+        s += CString(dec_str(kDefaultMaxEvents));
+        s += ", max_event_lines=";
+        s += CString(dec_str(kDefaultMaxEventLines));
+        s += ", max_event_age=";
+        s += format_duration_secs(kDefaultMaxEventAgeSecs);
+        s += ", require_ignore_drop=auto, all exclusions (channel and nick/mask) cleared";
+        return s;
+    }
 
     void LoadConfig() {
-        if (HasNV("before_max")) {
-            m_before_max = GetNV("before_max").ToUInt();
-        }
-        if (HasNV("after_max")) {
-            m_after_max = GetNV("after_max").ToUInt();
-        }
-        if (HasNV("max_events")) {
-            m_max_events = GetNV("max_events").ToUInt();
-        }
-        if (HasNV("max_event_lines")) {
-            m_max_event_lines = GetNV("max_event_lines").ToUInt();
+        // Values the module wrote itself are always in range. Anything else
+        // keeps the compiled-in default instead of wrapping (up to 0.14.1
+        // these were read with CString::ToUInt).
+        const char* const cap_keys[] = {"before", "after", "max_events", "max_event_lines"};
+        for (const char* key : cap_keys) {
+            CapSetting cap;
+            LookupCap(key, cap);
+            unsigned int n = 0;
+            if (HasNV(cap.nv_key) && parse_uint_cstr(GetNV(cap.nv_key), n)) {
+                this->*cap.member = n;
+            }
         }
         if (HasNV("max_event_age_secs")) {
             long long parsed = 0;
@@ -939,6 +1231,8 @@ class CHighlightCtx : public CModule {
         if (HasNV("dropped_by_cap")) m_dropped_by_cap = GetNV("dropped_by_cap").ToULongLong();
         if (HasNV("dropped_by_age")) m_dropped_by_age = GetNV("dropped_by_age").ToULongLong();
         if (HasNV("missed_while_paused")) m_missed_while_paused = GetNV("missed_while_paused").ToULongLong();
+        if (HasNV("journal_write_failures")) m_journal_write_failures = GetNV("journal_write_failures").ToULongLong();
+        m_journal_last_error = GetNV("journal_last_error");
         if (HasNV("journal_enabled")) {
             bool parsed = true;
             if (parse_on_off(GetNV("journal_enabled"), parsed)) {
@@ -997,35 +1291,14 @@ class CHighlightCtx : public CModule {
                 return false;
             }
 
-            if (key == "before") {
+            CapSetting cap;
+            if (LookupCap(key, cap)) {
                 unsigned int n = 0;
-                if (!parse_uint_cstr(val, n)) {
-                    sError = "Invalid value for before.";
+                if (!ParseCap(cap, val, n)) {
+                    sError = cap.load_error;
                     return false;
                 }
-                m_before_max = n;
-                SetNV("before_max", CString(dec_str(m_before_max)));
-            } else if (key == "after") {
-                unsigned int n = 0;
-                if (!parse_uint_cstr(val, n)) {
-                    sError = "Invalid value for after.";
-                    return false;
-                }
-                m_after_max = n;
-                SetNV("after_max", CString(dec_str(m_after_max)));
-            } else if (key == "max_event_lines") {
-                CString vl = val.AsLower();
-                if (vl == "off" || vl == "no" || vl == "false" || vl == "disable" || vl == "disabled") {
-                    m_max_event_lines = 0;
-                } else {
-                    unsigned int n = 0;
-                    if (!parse_uint_cstr(val, n)) {
-                        sError = "Invalid value for max_event_lines; use a number or off/0 to disable.";
-                        return false;
-                    }
-                    m_max_event_lines = n;
-                }
-                SetNV("max_event_lines", CString(dec_str(m_max_event_lines)));
+                StoreCap(cap, n);
             } else if (key == "max_event_age") {
                 long long secs = 0;
                 if (!parse_duration_secs(val, secs)) {
@@ -1050,19 +1323,6 @@ class CHighlightCtx : public CModule {
                 }
                 m_require_ignore_mode = mode;
                 SaveIgnoreMode();
-            } else if (key == "max_events") {
-                CString vl = val.AsLower();
-                if (vl == "off" || vl == "no" || vl == "false" || vl == "disable" || vl == "disabled") {
-                    m_max_events = 0;
-                } else {
-                    unsigned int n = 0;
-                    if (!parse_uint_cstr(val, n)) {
-                        sError = "Invalid value for max_events; use a number or off/0 to disable.";
-                        return false;
-                    }
-                    m_max_events = n;
-                }
-                SetNV("max_events", CString(dec_str(m_max_events)));
             } else if (key == "excludes") {
                 m_excluded.clear();
                 m_excluded_nicks.clear();
@@ -1129,13 +1389,16 @@ class CHighlightCtx : public CModule {
             if (err) *err = "empty mask";
             return false;
         }
-        for (char c : std::string(t.c_str())) {
+        // Scan the whole value. Up to 0.14.1 this scanned a c_str() copy,
+        // which ends at the first NUL, so the NUL check never fired and a
+        // mask was silently cut short at the NUL instead of being rejected.
+        for (char c : t) {
             if (c == '\r' || c == '\n' || c == '\0') {
                 if (err) *err = "mask contains control character (CR/LF/NUL)";
                 return false;
             }
         }
-        const std::string raw(t.c_str());
+        const std::string& raw = t;
         const bool has_bang = raw.find('!') != std::string::npos;
         const bool has_at   = raw.find('@') != std::string::npos;
         out.nick_only = !(has_bang || has_at);
@@ -1160,7 +1423,7 @@ class CHighlightCtx : public CModule {
     template <typename TMsg>
     bool IsSenderExcluded(const TMsg& Message, const CString& nick_raw) const {
         if (m_excluded_nicks.empty()) return false;
-        std::string nick_folded = rfc1459_fold(std::string(nick_raw.c_str()));
+        std::string nick_folded = rfc1459_fold(nick_raw);
         // Prefer the message's full nick!ident@host form; fall back to nick-only.
         std::string full;
         const CNick& n = Message.GetNick();
@@ -1168,13 +1431,13 @@ class CHighlightCtx : public CModule {
         CString i = n.GetIdent();
         if (!i.empty() || !h.empty()) {
             full.reserve(nick_raw.size() + i.size() + h.size() + 2);
-            full += nick_raw.c_str();
+            full += upto_nul(nick_raw);
             full += '!';
-            full += i.c_str();
+            full += upto_nul(i);
             full += '@';
-            full += h.c_str();
+            full += upto_nul(h);
         } else {
-            full = nick_raw.c_str();
+            full = upto_nul(nick_raw);
         }
         std::string full_folded = rfc1459_fold(full);
         return IsNickExcluded_folded(nick_folded, full_folded);
@@ -1247,11 +1510,10 @@ class CHighlightCtx : public CModule {
     }
 
     // Unified hook-order re-check used by OnLoad, OnBoot and Rearm. Updates
-    // m_ignore_drop_present_on_module_load (which despite its legacy name is
-    // now semantically "ignore_drop was ahead of us in hook order at last
-    // check") and recomputes the auto-armed runtime state.
+    // m_ignore_drop_ahead_at_last_check and recomputes the auto-armed
+    // runtime state.
     void RecheckIgnoreDropHookOrder(bool keep_armed) {
-        m_ignore_drop_present_on_module_load = IsIgnoreDropAheadOfUs();
+        m_ignore_drop_ahead_at_last_check = IsIgnoreDropAheadOfUs();
         RecomputeIgnoreDropRuntimeState(keep_armed);
     }
 
@@ -1266,7 +1528,7 @@ class CHighlightCtx : public CModule {
     // would silently come up unarmed and unprotected.
     void RecomputeIgnoreDropRuntimeState(bool keep_armed = false) {
         if (m_require_ignore_mode == ERequireIgnoreMode::Auto) {
-            m_auto_ignore_drop_armed = m_ignore_drop_present_on_module_load ||
+            m_auto_ignore_drop_armed = m_ignore_drop_ahead_at_last_check ||
                                        (keep_armed && m_auto_ignore_drop_armed);
         } else {
             m_auto_ignore_drop_armed = false;
@@ -1288,7 +1550,7 @@ class CHighlightCtx : public CModule {
     }
 
     CString IgnoreModeName() const {
-        return ignore_mode_to_cstring(m_require_ignore_mode);
+        return CString(ignore_mode_to_storage(m_require_ignore_mode));
     }
 
     // The strict requirement is in force but ignore_drop is not filtering
@@ -1311,14 +1573,23 @@ class CHighlightCtx : public CModule {
     }
 
     void EnsureJournalPath() {
-        m_journal_path = std::string(GetSavePath().c_str());
+        m_journal_path = upto_nul(GetSavePath());
         if (!m_journal_path.empty() && m_journal_path.back() != '/') m_journal_path.push_back('/');
         m_journal_path += kJournalName;
     }
 
+    std::string JournalTmpPath() const {
+        return m_journal_path + kJournalTmpSuffix;
+    }
+
+    // Journaling is on and was not suspended at load.
+    bool JournalWritable() const {
+        return m_journal_enabled && !m_journal_suspended;
+    }
+
     static std::string SerializeLine(const CaptureLine& line) {
-        const std::string nick_hex = hex_encode(std::string(line.nick.c_str()));
-        const std::string text_hex = hex_encode(std::string(line.text.c_str()));
+        const std::string nick_hex = hex_encode(upto_nul(line.nick));
+        const std::string text_hex = hex_encode(upto_nul(line.text));
         std::string raw = dec_str(line.ts_sec) + ";" + std::string(1, line.kind) + ";" + nick_hex + ";" + text_hex;
         return hex_encode(raw);
     }
@@ -1329,9 +1600,8 @@ class CHighlightCtx : public CModule {
         std::vector<std::string> parts = split_char(raw, ';');
         if (parts.size() != 4) return false;
 
-        char* endp = nullptr;
-        long long ts = std::strtoll(parts[0].c_str(), &endp, 10);
-        if (!endp || *endp != '\0') return false;
+        long long ts = 0;
+        if (!parse_i64_strict(parts[0], ts)) return false;
         if (parts[1].size() != 1) return false;
 
         std::string nick, text;
@@ -1350,7 +1620,7 @@ class CHighlightCtx : public CModule {
         for (const auto& line : ev.before) before_hex.push_back(SerializeLine(line));
 
         return std::string("B\t") + dec_str(ev.id) + "\t" +
-               hex_encode(std::string(ev.channel.c_str())) + "\t" +
+               hex_encode(upto_nul(ev.channel)) + "\t" +
                dec_str(ev.started_ts) + "\t" +
                dec_str(ev.after_cap) + "\t" +
                join_char(before_hex, ',') + "\t" +
@@ -1410,19 +1680,88 @@ class CHighlightCtx : public CModule {
         return std::string("D\t") + dec_str(id);
     }
 
+    // Queue one record. Inside a JournalBatch it is written when the batch
+    // ends; outside one it is written immediately. The line count includes
+    // queued records, as it included each record appended on its own before,
+    // so compaction triggers at the same points.
     bool AppendJournal(const std::string& line) {
-        if (!m_journal_enabled) return true;
+        if (!JournalWritable()) return true;
         if (m_journal_path.empty()) EnsureJournalPath();
-        bool ok = durable_append_line(m_journal_path, line);
-        if (ok) ++m_journal_line_count;
+        m_journal_buf += line;
+        m_journal_buf.push_back('\n');
+        ++m_journal_buf_lines;
+        ++m_journal_line_count;
+        if (m_journal_batch_depth == 0) return FlushJournal();
+        return true;
+    }
+
+    // Write the queued records with one write() and one fsync().
+    bool FlushJournal() {
+        if (m_journal_buf.empty()) return true;
+        std::string data;
+        if (m_journal_needs_newline) data.push_back('\n');
+        data += m_journal_buf;
+        const bool ok = durable_append(m_journal_path, data);
+        const int err = errno;
+        if (ok) {
+            m_journal_needs_newline = false;
+        } else {
+            m_journal_line_count -= m_journal_buf_lines;
+            // The failed write may have left part of a line behind.
+            m_journal_needs_newline = true;
+            NoteJournalFailure(err);
+        }
+        m_journal_buf.clear();
+        m_journal_buf_lines = 0;
         return ok;
     }
 
-    bool LoadJournal(CString& sError) {
+    // Called when the outermost JournalBatch ends.
+    void EndJournalBatch() {
+        if (m_compact_requested) CompactJournalInternal();
+        FlushJournal();
+    }
+
+    // Ask for a compaction when the current operation ends. Used where the
+    // open-event list may be part-way through an update (ExpireOldPending is
+    // reached from FinalizeEvent). Outside a batch it runs immediately.
+    void RequestCompaction() {
+        m_compact_requested = true;
+        if (m_journal_batch_depth == 0) EndJournalBatch();
+    }
+
+    void NoteJournalFailure(int err) {
+        ++m_journal_write_failures;
+        m_journal_last_error = errno_text(err);
+        SetNV("journal_write_failures", CString(dec_str(m_journal_write_failures)));
+        SetNV("journal_last_error", m_journal_last_error);
+    }
+
+    // Remove a compaction temp file left by a crash during a rewrite (or by
+    // a pre-0.15.0 build after a failed one). Never valid: a successful
+    // rewrite renames it over the journal.
+    void RemoveStaleTempFile() {
+        const std::string tmp = JournalTmpPath();
+        if (::unlink(tmp.c_str()) == 0) fsync_parent_dir(tmp);
+    }
+
+    void LoadJournal() {
         std::vector<std::string> lines;
-        if (!slurp_lines(m_journal_path, lines)) {
-            m_journal_line_count = 0;
-            return true;
+        bool torn_tail = false;
+        CString read_error;
+        switch (read_journal_lines(m_journal_path, lines, torn_tail, read_error)) {
+            case EJournalRead::Missing:
+                m_journal_line_count = 0;
+                return;
+            case EJournalRead::Error:
+                // Up to 0.14.1 this was treated like a missing journal, and
+                // the first compaction then overwrote the unreadable file.
+                m_journal_suspended = true;
+                m_journal_suspend_reason = read_error;
+                m_journal_line_count = 0;
+                return;
+            case EJournalRead::Ok:
+                break;
         }
         m_journal_line_count = lines.size();
 
@@ -1435,15 +1774,15 @@ class CHighlightCtx : public CModule {
             if (parts.empty()) continue;
 
             const std::string& op = parts[0];
+            unsigned long long id = 0;
             if (op == "B") {
                 if (parts.size() != 7) continue;
-                char* endp1 = nullptr;
-                char* endp2 = nullptr;
-                char* endp3 = nullptr;
-                unsigned long long id = std::strtoull(parts[1].c_str(), &endp1, 10);
-                long long started = std::strtoll(parts[3].c_str(), &endp2, 10);
-                unsigned long after_cap_ul = std::strtoul(parts[4].c_str(), &endp3, 10);
-                if (!endp1 || *endp1 != '\0' || !endp2 || *endp2 != '\0' || !endp3 || *endp3 != '\0') continue;
+                long long started = 0;
+                unsigned long long after_cap = 0;
+                if (!parse_u64_strict(parts[1], id) || !parse_i64_strict(parts[3], started) ||
+                    !parse_u64_strict(parts[4], after_cap) || after_cap > UINT_MAX) {
+                    continue;
+                }
 
                 std::string chan;
                 if (!hex_decode(parts[2], chan)) continue;
@@ -1453,7 +1792,7 @@ class CHighlightCtx : public CModule {
                 ev.channel = chan.c_str();
                 ev.channel_lc = rfc1459_fold(ev.channel);
                 ev.started_ts = started;
-                ev.after_cap = static_cast<unsigned int>(after_cap_ul);
+                ev.after_cap = static_cast<unsigned int>(after_cap);
                 ev.after_target = ev.after_cap;
 
                 if (!parts[5].empty()) {
@@ -1470,10 +1809,7 @@ class CHighlightCtx : public CModule {
                 all.insert(std::make_pair(id, Event())).first->second = ev;
                 if (id > max_id) max_id = id;
             } else if (op == "A") {
-                if (parts.size() != 3) continue;
-                char* endp = nullptr;
-                unsigned long long id = std::strtoull(parts[1].c_str(), &endp, 10);
-                if (!endp || *endp != '\0') continue;
+                if (parts.size() != 3 || !parse_u64_strict(parts[1], id)) continue;
                 auto it = all.find(id);
                 if (it == all.end()) continue;
                 CaptureLine cl;
@@ -1481,13 +1817,8 @@ class CHighlightCtx : public CModule {
                 it->second.after.push_back(cl);
                 if (id > max_id) max_id = id;
             } else if (op == "X") {
-                if (parts.size() != 3) continue;
-                char* endp1 = nullptr;
-                char* endp2 = nullptr;
-                unsigned long long id = std::strtoull(parts[1].c_str(), &endp1, 10);
-                unsigned long long idx = std::strtoull(parts[2].c_str(), &endp2, 10);
-                if (!endp1 || *endp1 != '\0' || !endp2 || *endp2 != '\0') continue;
-                if (parts[1].empty() || parts[2].empty()) continue;
+                unsigned long long idx = 0;
+                if (parts.size() != 3 || !parse_u64_strict(parts[1], id) || !parse_u64_strict(parts[2], idx)) continue;
                 auto it = all.find(id);
                 if (it == all.end()) continue;
                 // The X record is always written after the A record it refers
@@ -1497,29 +1828,20 @@ class CHighlightCtx : public CModule {
                 TryExtend(it->second, static_cast<size_t>(idx));
                 if (id > max_id) max_id = id;
             } else if (op == "C") {
-                if (parts.size() != 2) continue;
-                char* endp = nullptr;
-                unsigned long long id = std::strtoull(parts[1].c_str(), &endp, 10);
-                if (!endp || *endp != '\0' || parts[1].empty()) continue;
+                if (parts.size() != 2 || !parse_u64_strict(parts[1], id)) continue;
                 auto it = all.find(id);
                 if (it == all.end()) continue;
                 it->second.capped = true;
                 if (id > max_id) max_id = id;
             } else if (op == "F") {
-                if (parts.size() != 3) continue;
-                char* endp = nullptr;
-                unsigned long long id = std::strtoull(parts[1].c_str(), &endp, 10);
-                if (!endp || *endp != '\0') continue;
+                if (parts.size() != 3 || !parse_u64_strict(parts[1], id)) continue;
                 auto it = all.find(id);
                 if (it == all.end()) continue;
                 it->second.finalized = true;
                 it->second.partial = (parts[2] == "1");
                 if (id > max_id) max_id = id;
             } else if (op == "D") {
-                if (parts.size() != 2) continue;
-                char* endp = nullptr;
-                unsigned long long id = std::strtoull(parts[1].c_str(), &endp, 10);
-                if (!endp || *endp != '\0') continue;
+                if (parts.size() != 2 || !parse_u64_strict(parts[1], id)) continue;
                 all.erase(id);
                 if (id > max_id) max_id = id;
             }
@@ -1537,68 +1859,64 @@ class CHighlightCtx : public CModule {
         }
 
         m_next_id = max_id + 1;
-        if (m_journal_line_count > m_compact_at) {
-            if (!CompactJournalInternal()) {
-                sError = "highlightctx loaded, but journal compaction failed; continuing with existing state.";
-            }
+        if (torn_tail) {
+            // The last write was cut short. Appending now would join the next
+            // record onto that fragment and lose it at the following load, so
+            // rewrite the journal from the state just recovered. If that
+            // fails, the next append starts on a fresh line instead.
+            if (!CompactJournalInternal()) m_journal_needs_newline = true;
+        } else if (m_journal_line_count > m_compact_at) {
+            CompactJournalInternal();
         }
-        return true;
+    }
+
+    // All records for one event, as compaction writes them. Returns the
+    // number of lines appended.
+    static size_t AppendEventRecords(std::string& out, const Event& ev, bool finalized) {
+        size_t n = 0;
+        auto add = [&](const std::string& line) {
+            out += line;
+            out.push_back('\n');
+            ++n;
+        };
+        add(SerializeBegin(ev));
+        for (size_t i = 0; i < ev.after.size(); ++i) {
+            add(SerializeAfter(ev.id, ev.after[i]));
+            if (ev.after[i].extends_event) add(SerializeExtend(ev.id, i));
+        }
+        if (ev.capped) add(SerializeCapped(ev.id));
+        if (finalized) add(SerializeFinalize(ev.id, ev.partial));
+        return n;
     }
 
     bool CompactJournalInternal() {
+        m_compact_requested = false;
         // With journaling off there is nothing on disk representing current
         // state, and an untouched leftover file is only removed by Compact.
-        if (!m_journal_enabled) return true;
+        // A suspended journal is never written.
+        if (!JournalWritable()) return true;
         std::string out;
-        auto append_line = [&](const std::string& line) {
-            out += line;
-            out.push_back('\n');
-        };
-
         size_t lines_written = 0;
         for (const auto& by_chan : m_open_by_chan) {
             for (const auto& ev : by_chan.second) {
-                append_line(SerializeBegin(ev));
-                ++lines_written;
-                for (size_t i = 0; i < ev.after.size(); ++i) {
-                    append_line(SerializeAfter(ev.id, ev.after[i]));
-                    ++lines_written;
-                    if (ev.after[i].extends_event) {
-                        append_line(SerializeExtend(ev.id, i));
-                        ++lines_written;
-                    }
-                }
-                if (ev.capped) {
-                    append_line(SerializeCapped(ev.id));
-                    ++lines_written;
-                }
+                lines_written += AppendEventRecords(out, ev, /*finalized=*/false);
             }
         }
         for (const auto& ev : m_pending) {
-            append_line(SerializeBegin(ev));
-            ++lines_written;
-            for (size_t i = 0; i < ev.after.size(); ++i) {
-                append_line(SerializeAfter(ev.id, ev.after[i]));
-                ++lines_written;
-                if (ev.after[i].extends_event) {
-                    append_line(SerializeExtend(ev.id, i));
-                    ++lines_written;
-                }
-            }
-            if (ev.capped) {
-                append_line(SerializeCapped(ev.id));
-                ++lines_written;
-            }
-            append_line(SerializeFinalize(ev.id, ev.partial));
-            ++lines_written;
+            lines_written += AppendEventRecords(out, ev, /*finalized=*/true);
         }
 
-        bool ok = durable_replace_file(m_journal_path, out);
-        if (ok) {
-            m_journal_line_count = lines_written;
-            m_compact_at = std::max(kCompactThresholdLines, lines_written * 2);
+        if (!durable_replace_file(m_journal_path, out)) {
+            NoteJournalFailure(errno);
+            return false;
         }
-        return ok;
+        m_journal_line_count = lines_written;
+        m_compact_at = std::max(kCompactThresholdLines, lines_written * 2);
+        // The rewritten file already holds everything still queued.
+        m_journal_buf.clear();
+        m_journal_buf_lines = 0;
+        m_journal_needs_newline = false;
+        return true;
     }
 
     void TrimAllRings() {
@@ -1672,21 +1990,6 @@ class CHighlightCtx : public CModule {
         return pClient->IsTagEnabled("time") || pClient->IsCapEnabled("server-time");
     }
 
-    CString EscapeMsgTagValue(const CString& in) const {
-        CString out;
-        for (const char c : std::string(in.c_str())) {
-            switch (c) {
-                case ';': out += "\\:"; break;
-                case ' ': out += "\\s"; break;
-                case '\\': out += "\\\\"; break;
-                case '\r': break;
-                case '\n': break;
-                default: out += c; break;
-            }
-        }
-        return out;
-    }
-
     CString BuildReplayRawPrivmsg(const CString& body, long long ts_sec, bool with_time_tag, CClient* pClient) const {
         CString line;
         if (with_time_tag) {
@@ -1728,16 +2031,26 @@ class CHighlightCtx : public CModule {
         AppendJournal(SerializeFinalize(ev.id, partial));
 
         ExpireOldPending();
+        EnforceMaxEvents();
+    }
 
-        // If max_events is enabled, drop the oldest pending event(s) to stay within the cap.
-        if (m_max_events > 0) {
-            while (m_pending.size() > m_max_events) {
-                AppendJournal(SerializeDelivered(m_pending.front().id));
-                m_pending.pop_front();
-                ++m_dropped_by_cap;
-                SetNV("dropped_by_cap", CString(dec_str(m_dropped_by_cap)));
-            }
+    // If max_events is enabled, drop the oldest pending event(s) to stay
+    // within the cap. Returns how many were dropped. The counter is saved once
+    // per call; up to 0.14.1 FinalizeEvent rewrote the NV registry once per
+    // dropped event.
+    size_t EnforceMaxEvents() {
+        if (m_max_events == 0) return 0;
+        size_t dropped = 0;
+        while (m_pending.size() > m_max_events) {
+            AppendJournal(SerializeDelivered(m_pending.front().id));
+            m_pending.pop_front();
+            ++dropped;
         }
+        if (dropped > 0) {
+            m_dropped_by_cap += dropped;
+            SetNV("dropped_by_cap", CString(dec_str(m_dropped_by_cap)));
+        }
+        return dropped;
     }
 
     // Drop pending events older than max_event_age. Pending events are stored
@@ -1755,7 +2068,14 @@ class CHighlightCtx : public CModule {
         if (dropped > 0) {
             m_dropped_by_age += dropped;
             SetNV("dropped_by_age", CString(dec_str(m_dropped_by_age)));
-            CompactJournalInternal();
+            // Purge the expired text from disk, but only once the current
+            // operation is done with the open-event list. This is reached
+            // from FinalizeEvent while FeedOpenEvents or
+            // FinalizeAllOpenAsPartial still lists the finalizing event (and,
+            // in FeedOpenEvents, possibly moved-from slots) as open. Up to
+            // 0.14.1 the rewrite ran right here and journaled that event as
+            // open, so an expired event came back after a restart.
+            RequestCompaction();
         }
     }
 
@@ -1823,6 +2143,31 @@ class CHighlightCtx : public CModule {
         SetNV("missed_while_paused", "0");
     }
 
+    // Tell the user about journal writes that failed, and about a journal
+    // that is suspended because it could not be read at load. Writing the
+    // journal only happens while detached, so a warning printed at the time
+    // reached nobody; up to 0.14.1 a failure was not reported at all.
+    void ReportJournalProblems() {
+        if (m_journal_write_failures > 0) {
+            CString note = "note: ";
+            note += CString(dec_str(m_journal_write_failures));
+            note += " journal write(s) failed since the last replay (last error: ";
+            note += m_journal_last_error;
+            note += "), so some highlight context was not saved to disk. Events are replayed from memory, but anything captured while writes were failing would have been lost if ZNC had restarted. See Status.";
+            ReplayLineToClient(note, static_cast<long long>(::time(nullptr)));
+            m_journal_write_failures = 0;
+            m_journal_last_error.clear();
+            SetNV("journal_write_failures", "0");
+            SetNV("journal_last_error", "");
+        }
+        if (m_journal_enabled && m_journal_suspended) {
+            CString note = "note: journal writes are suspended for this session because the journal file could not be read when highlightctx loaded (";
+            note += m_journal_suspend_reason;
+            note += "). Events are kept in memory only, and are lost on unload, restart, or crash. Fix the file, then reload highlightctx. See Status.";
+            ReplayLineToClient(note, static_cast<long long>(::time(nullptr)));
+        }
+    }
+
     void FinalizeAllOpenAsPartial() {
         std::map<std::string, std::vector<Event>> still_open;
         for (auto& kv : m_open_by_chan) {
@@ -1854,9 +2199,10 @@ class CHighlightCtx : public CModule {
             ev.before.assign(rit->second.begin(), rit->second.end());
         }
 
-        if (!AppendJournal(SerializeBegin(ev))) {
-            PutModule("warning: could not durably journal a new highlight event begin record.");
-        }
+        // A failed write is counted and reported at the next replay. Up to
+        // 0.14.1 this printed a warning, but capture only runs while no
+        // client is attached, so the warning never reached anyone.
+        AppendJournal(SerializeBegin(ev));
 
         if (ev.after_cap == 0) {
             FinalizeEvent(ev, false);
@@ -1940,10 +2286,11 @@ class CHighlightCtx : public CModule {
         const CString mynick = CurrentNick();
         // RFC 1459 casemapping: [ ] \ fold to { } | on the networks this module
         // targets, so self-detection must fold rather than ASCII-lowercase.
-        const bool is_self = (rfc1459_fold(line.nick) == rfc1459_fold(mynick));
+        const std::string mynick_folded = rfc1459_fold(mynick);
+        const bool is_self = (rfc1459_fold(line.nick) == mynick_folded);
         return !is_self &&
                contains_nick_highlight(line.text, mynick,
-                   [&](const std::string& token) { return is_other_nick_in_chan(pChan, mynick, token); }) &&
+                   [&](const std::string& token) { return is_other_nick_in_chan(pChan, mynick_folded, token); }) &&
                !IsSenderExcluded(Message, line.nick);
     }
 
@@ -1966,6 +2313,9 @@ class CHighlightCtx : public CModule {
     template <typename TMsg>
     void HandleIncoming(TMsg& Message, char kind) {
         if (!GetNetwork() || GetNetwork()->IsUserAttached()) return;
+        // Every journal record for this message goes out in one write and
+        // one fsync when this returns.
+        JournalBatch batch(*this);
         if (IsCapturePausedForIgnoreDrop()) {
             CountMissedWhilePaused(Message, kind);
             return;
@@ -2013,6 +2363,7 @@ class CHighlightCtx : public CModule {
         ExpireOldPending();
         ReportDroppedEvents();
         ReportMissedWhilePaused();
+        ReportJournalProblems();
         if (m_pending.empty()) {
             if (manual) PutModule("No pending highlight events.");
             CompactJournalInternal();
@@ -2078,12 +2429,12 @@ class CHighlightCtx : public CModule {
         PutModule("Overlapping highlights: if another qualifying highlight arrives in the same channel while an event is still collecting its after lines, no second event is started. The existing event is extended instead: that line is marked with >>> as an additional trigger, and the event keeps collecting until a full after window (using the after cap the event started with) has followed the latest trigger. The replay header then shows after=<collected>/<target> and triggers=<n>. Self lines and lines from nick/mask-excluded senders never extend an event. A highlight arriving after the event has already completed starts a new event as usual.");
         PutModule("Replay target: *highlightctx. When the current client supports IRCv3 server-time/time tags, replay is emitted as synthetic raw PRIVMSG lines with original @time values so the client can display historical timestamps natively. If the client does not support that, replay falls back to text prefixed with the original UTC timestamp.");
         PutModule("Events are sorted by channel name first, then by event time/id within each channel. A spacer line is added between events for readability.");
-        PutModule("Persistence strategy: ordinary chatter stays only in RAM, while actual highlight events are durably journaled to disk as they happen. That keeps the hot path light but preserves active highlight captures across an unexpected VPS shutdown.");
+        PutModule("Persistence strategy: ordinary chatter stays only in RAM, while actual highlight events are durably journaled to disk as they happen. That keeps the hot path light but preserves active highlight captures across an unexpected VPS shutdown. The records produced by one incoming message are written and fsynced together. A failed journal write is counted and reported at the next replay and in Status.");
         PutModule("Growth controls: max_events caps how many finalized events wait for replay (default 100, oldest dropped first). max_event_lines caps the total captured lines in one event (default 100) by limiting extension, never the configured window; a capped event shows 'capped' in its replay header and the next highlight after it finalizes starts a fresh event. max_event_age optionally drops pending events older than a given duration without replaying them, as a retention control (default off). Whenever events are dropped for either reason, the count is reported at the top of the next replay and in Status, so shedding is never silent.");
         PutModule("Journaling can be turned off with the journal=off load argument. Highlight context then never touches disk, at the cost of losing open and pending events on unload, restart, or crash. Status shows which mode is active, and with journaling off, Compact removes a journal file left over from an earlier session.");
         PutModule("Exclusions: AddExclude accepts both channel names (starting with #, &, +, or !) and nick/hostmask patterns. Channel exclusions drop the channel entirely. Nick/mask exclusions are narrower: messages from the excluded sender still appear as before/after context for other events, but cannot start a new event themselves. Masks use RFC 1459 case folding and support * and ? wildcards, matching the syntax used by ignore_drop. A mask containing ! or @ is matched against the full nick!ident@host; otherwise it is matched against the nickname only.");
         PutModule("ignore_drop modes: off = never required. on = capture only while ignore_drop's hooks fire before ours, and stay paused otherwise. auto = the same strict behavior is armed only if ignore_drop is positioned ahead of highlightctx in the network's module list. Arming is re-evaluated at OnLoad, at OnBoot for znc.conf-loaded modules, and on demand via Rearm; ZNC dispatches module load/unload notifications to global-scope modules only, so a runtime change to ignore_drop does not re-arm by itself. Whether ignore_drop is actually ahead is checked live on every incoming message: whenever the strict requirement is in force and ignore_drop is absent or behind us, capture pauses. ReloadMod and UpdateMod re-add a module at the end of the list, so reloading ignore_drop puts it behind highlightctx; UpdateMod highlightctx afterwards restores the order. Highlights that arrive while paused are counted and reported at the next replay. Armed state is sticky by design, including across restarts and reloads of highlightctx, so capture never silently resumes without the protection the user asked for; Rearm or SetRequireIgnoreDrop off gives it up explicitly. An ignore_drop loaded at user scope runs before all network modules and counts as ahead.");
-        PutModule("Primary commands: Status, SetBefore, SetAfter, SetMaxEvents, AddExclude, DelExclude, ListExcludes, SetRequireIgnoreDrop, Rearm, Reset, ReplayNow, Compact, ClearPending.");
+        PutModule("Primary commands: Status, SetBefore, SetAfter, SetMaxEvents, SetMaxEventLines, SetMaxEventAge, AddExclude, DelExclude, ListExcludes, SetRequireIgnoreDrop, Rearm, Reset, ReplayNow, Compact, ClearPending.");
     }
 
     void CmdStatus() {
@@ -2106,13 +2457,11 @@ class CHighlightCtx : public CModule {
         // the armed flag is state that Rearm and the other re-check points
         // update.
         const EIgnoreDropPos pos = IgnoreDropPosition();
-        PutModule(CString("require_ignore_drop mode: ") + IgnoreModeName());
-        PutModule(CString("ignore_drop ahead of highlightctx in hook order: ") +
-                  (pos == EIgnoreDropPos::AheadUser ? "yes (user-scope instance)" : (pos == EIgnoreDropPos::AheadNetwork ? "yes" : "no")));
-        PutModule(CString("auto mode armed: ") + ((m_require_ignore_mode == ERequireIgnoreMode::Auto && m_auto_ignore_drop_armed) ? "yes" : "no"));
-        PutModule(CString("effective ignore_drop requirement now: ") + (IsIgnoreDropRequirementEffective() ? "yes" : "no"));
-        PutModule(CString("ignore_drop currently loaded: ") +
-                  (pos == EIgnoreDropPos::AheadUser ? "yes (user scope)" : (pos == EIgnoreDropPos::Absent ? "no" : "yes")));
+        PutModule(IgnoreModeLine());
+        PutModule(IgnoreDropAheadLine(pos));
+        PutModule(AutoArmedLine());
+        PutModule(RequirementEffectiveLine());
+        PutModule(IgnoreDropLoadedLine(pos));
         if (IsCapturePausedForIgnoreDrop()) {
             CString note = "note: capture is PAUSED. require_ignore_drop=";
             note += IgnoreModeName();
@@ -2138,37 +2487,87 @@ class CHighlightCtx : public CModule {
         PutModule(CString("excluded nicks/masks: ") + CString(dec_str(m_excluded_nicks.size())));
         PutModule(CString("open events: ") + CString(dec_str(open_count)));
         PutModule(CString("pending finalized events: ") + CString(dec_str(m_pending.size())));
-        PutModule(CString("journal: ") + (m_journal_enabled ? "enabled (events survive restarts)" : "disabled (memory only; events are lost on unload, restart, or crash)"));
+        if (!m_journal_enabled) {
+            PutModule("journal: disabled (memory only; events are lost on unload, restart, or crash)");
+        } else if (m_journal_suspended) {
+            PutModule(CString("journal: enabled, but suspended for this session: the journal file could not be read at load (") +
+                      m_journal_suspend_reason + "), so nothing is written to it and events are kept in memory only. Fix the file, then reload highlightctx.");
+        } else {
+            PutModule("journal: enabled (events survive restarts)");
+        }
         PutModule(CString("journal path: ") + m_journal_path.c_str());
+        CString failures = CString("journal write failures since last replay: ") + CString(dec_str(m_journal_write_failures));
+        if (m_journal_write_failures > 0) {
+            failures += " (last error: ";
+            failures += m_journal_last_error;
+            failures += ")";
+        }
+        PutModule(failures);
         if (!m_journal_enabled) {
             const long long leftover = file_size_or_missing(m_journal_path);
             if (leftover > 0) {
                 PutModule(CString("note: a journal file from an earlier session still exists at that path (") +
                           CString(dec_str(leftover)) + " bytes) and is being ignored. Run Compact to remove it.");
             }
+            const long long leftover_tmp = file_size_or_missing(JournalTmpPath());
+            if (leftover_tmp > 0) {
+                PutModule(CString("note: a temporary journal file from an earlier session also exists (") +
+                          CString(dec_str(leftover_tmp)) + " bytes, " + JournalTmpPath().c_str() + ") and is being ignored. Run Compact to remove it.");
+            }
         }
     }
 
-    void CmdSetBefore(const CString& sLine) {
+    // ignore_drop diagnostic lines shared by Status and Rearm. `pos` is read
+    // live by the caller.
+    CString IgnoreModeLine() const {
+        return CString("require_ignore_drop mode: ") + IgnoreModeName();
+    }
+
+    static CString IgnoreDropAheadLine(EIgnoreDropPos pos) {
+        return CString("ignore_drop ahead of highlightctx in hook order: ") +
+               (pos == EIgnoreDropPos::AheadUser ? "yes (user-scope instance)"
+                                                 : (pos == EIgnoreDropPos::AheadNetwork ? "yes" : "no"));
+    }
+
+    static CString IgnoreDropLoadedLine(EIgnoreDropPos pos) {
+        return CString("ignore_drop currently loaded: ") +
+               (pos == EIgnoreDropPos::AheadUser ? "yes (user scope)" : (pos == EIgnoreDropPos::Absent ? "no" : "yes"));
+    }
+
+    CString AutoArmedLine() const {
+        return CString("auto mode armed: ") +
+               ((m_require_ignore_mode == ERequireIgnoreMode::Auto && m_auto_ignore_drop_armed) ? "yes" : "no");
+    }
+
+    CString RequirementEffectiveLine() const {
+        return CString("effective ignore_drop requirement now: ") + (IsIgnoreDropRequirementEffective() ? "yes" : "no");
+    }
+
+    // Parse `v` for the cap named `load_key` and store it. False (nothing
+    // changed) if `v` is not valid for that cap.
+    bool SetCapFromCommand(const char* load_key, const CString& v) {
+        CapSetting cap;
+        LookupCap(load_key, cap);
         unsigned int n = 0;
-        if (!parse_uint_cstr(sLine.Token(1, false), n)) {
+        if (!ParseCap(cap, v, n)) return false;
+        StoreCap(cap, n);
+        return true;
+    }
+
+    void CmdSetBefore(const CString& sLine) {
+        if (!SetCapFromCommand("before", sLine.Token(1, false))) {
             PutModule("Usage: SetBefore <count>");
             return;
         }
-        m_before_max = n;
-        SetNV("before_max", CString(dec_str(m_before_max)));
         TrimAllRings();
         PutModule(CString("before cap set to ") + CString(dec_str(m_before_max)));
     }
 
     void CmdSetAfter(const CString& sLine) {
-        unsigned int n = 0;
-        if (!parse_uint_cstr(sLine.Token(1, false), n)) {
+        if (!SetCapFromCommand("after", sLine.Token(1, false))) {
             PutModule("Usage: SetAfter <count>");
             return;
         }
-        m_after_max = n;
-        SetNV("after_max", CString(dec_str(m_after_max)));
         PutModule(CString("after cap set to ") + CString(dec_str(m_after_max)) +
                   " (new events use the new cap; already-open events keep the cap they started with)");
     }
@@ -2250,7 +2649,7 @@ class CHighlightCtx : public CModule {
                 const size_t nnicks = m_excluded_nicks.size();
                 if (idx <= nchans) {
                     CString removed = chans[idx - 1];
-                    m_excluded.erase(std::string(removed.c_str()));
+                    m_excluded.erase(removed);
                     SaveExcludes();
                     CString msg = "Removed channel exclusion: ";
                     msg += removed;
@@ -2379,17 +2778,18 @@ class CHighlightCtx : public CModule {
         const bool was_armed = m_auto_ignore_drop_armed;
         RecheckIgnoreDropHookOrder(/*keep_armed=*/false);
 
+        // Same order as before 0.15.0; Status prints these lines in its own
+        // order. The position is read again live, which is what the re-check
+        // just stored, so "ahead" agrees with m_ignore_drop_ahead_at_last_check.
         const EIgnoreDropPos pos = IgnoreDropPosition();
         const bool now_loaded = (pos != EIgnoreDropPos::Absent);
-        const bool now_ahead  = m_ignore_drop_present_on_module_load;
+        const bool now_ahead  = m_ignore_drop_ahead_at_last_check;
 
-        PutModule(CString("ignore_drop currently loaded: ") +
-                  (pos == EIgnoreDropPos::AheadUser ? "yes (user scope)" : (now_loaded ? "yes" : "no")));
-        PutModule(CString("ignore_drop ahead of highlightctx in hook order: ") +
-                  (pos == EIgnoreDropPos::AheadUser ? "yes (user-scope instance)" : (now_ahead ? "yes" : "no")));
-        PutModule(CString("require_ignore_drop mode: ") + IgnoreModeName());
-        PutModule(CString("auto mode armed: ") + ((m_require_ignore_mode == ERequireIgnoreMode::Auto && m_auto_ignore_drop_armed) ? "yes" : "no"));
-        PutModule(CString("effective ignore_drop requirement now: ") + (IsIgnoreDropRequirementEffective() ? "yes" : "no"));
+        PutModule(IgnoreDropLoadedLine(pos));
+        PutModule(IgnoreDropAheadLine(pos));
+        PutModule(IgnoreModeLine());
+        PutModule(AutoArmedLine());
+        PutModule(RequirementEffectiveLine());
 
         if (m_require_ignore_mode == ERequireIgnoreMode::Auto) {
             if (!now_loaded) {
@@ -2415,38 +2815,20 @@ class CHighlightCtx : public CModule {
     }
 
     void CmdSetMaxEvents(const CString& sLine) {
-        CString val = sLine.Token(1, false).Trim_n();
-        if (val.empty()) {
+        const CString val = sLine.Token(1, false).Trim_n();
+        if (val.empty() || !SetCapFromCommand("max_events", val)) {
             PutModule("Usage: SetMaxEvents <count|0|off>  (0 or off = disabled, no cap on pending events)");
             return;
         }
-        CString vl = val.AsLower();
-        if (vl == "off" || vl == "no" || vl == "false" || vl == "disable" || vl == "disabled") {
-            m_max_events = 0;
-        } else {
-            unsigned int n = 0;
-            if (!parse_uint_cstr(val, n)) {
-                PutModule("Usage: SetMaxEvents <count|0|off>  (0 or off = disabled, no cap on pending events)");
-                return;
-            }
-            m_max_events = n;
-        }
-        SetNV("max_events", CString(dec_str(m_max_events)));
 
         if (m_max_events == 0) {
             PutModule("max_events set to disabled (no cap on pending events).");
         } else {
             PutModule(CString("max_events set to ") + CString(dec_str(m_max_events)) +
                       " (new events will start dropping the oldest once the cap is reached).");
-            if (m_pending.size() > m_max_events) {
-                size_t to_drop = m_pending.size() - m_max_events;
-                for (size_t i = 0; i < to_drop; ++i) {
-                    AppendJournal(SerializeDelivered(m_pending.front().id));
-                    m_pending.pop_front();
-                    ++m_dropped_by_cap;
-                }
-                SetNV("dropped_by_cap", CString(dec_str(m_dropped_by_cap)));
-                PutModule(CString("Dropped ") + CString(dec_str(to_drop)) +
+            const size_t dropped = EnforceMaxEvents();
+            if (dropped > 0) {
+                PutModule(CString("Dropped ") + CString(dec_str(dropped)) +
                           " oldest pending event(s) to enforce the new cap immediately.");
                 CompactJournalInternal();
             }
@@ -2454,23 +2836,12 @@ class CHighlightCtx : public CModule {
     }
 
     void CmdSetMaxEventLines(const CString& sLine) {
-        CString val = sLine.Token(1, false);
-        CString vl = val.AsLower();
-        if (val.empty()) {
+        // "0" needs no special case: it parses as the number 0.
+        const CString val = sLine.Token(1, false);
+        if (val.empty() || !SetCapFromCommand("max_event_lines", val)) {
             PutModule("Usage: SetMaxEventLines <count|0|off>");
             return;
         }
-        if (vl == "off" || vl == "no" || vl == "false" || vl == "disable" || vl == "disabled" || vl == "0") {
-            m_max_event_lines = 0;
-        } else {
-            unsigned int n = 0;
-            if (!parse_uint_cstr(val, n)) {
-                PutModule("Usage: SetMaxEventLines <count|0|off>");
-                return;
-            }
-            m_max_event_lines = n;
-        }
-        SetNV("max_event_lines", CString(dec_str(m_max_event_lines)));
         if (m_max_event_lines == 0) {
             PutModule("max_event_lines set to disabled (events can grow without limit through extension).");
             return;
@@ -2510,25 +2881,26 @@ class CHighlightCtx : public CModule {
     }
 
     void CmdReset() {
-        m_before_max = 8;
-        m_after_max = 8;
-        m_max_events = 100;
-        m_max_event_lines = 100;
-        m_max_event_age_secs = 0;
+        CapSetting cap;
+        LookupCap("before", cap);
+        StoreCap(cap, kDefaultBefore);
+        LookupCap("after", cap);
+        StoreCap(cap, kDefaultAfter);
+        LookupCap("max_events", cap);
+        StoreCap(cap, kDefaultMaxEvents);
+        LookupCap("max_event_lines", cap);
+        StoreCap(cap, kDefaultMaxEventLines);
+        m_max_event_age_secs = kDefaultMaxEventAgeSecs;
+        SetNV("max_event_age_secs", CString(dec_str(m_max_event_age_secs)));
         m_require_ignore_mode = ERequireIgnoreMode::Auto;
         m_excluded.clear();
         m_excluded_nicks.clear();
         RecheckIgnoreDropHookOrder(/*keep_armed=*/false);
         TrimAllRings();
-        SetNV("before_max", "8");
-        SetNV("after_max", "8");
-        SetNV("max_events", "100");
-        SetNV("max_event_lines", "100");
-        SetNV("max_event_age_secs", "0");
         SaveIgnoreMode();
         SaveExcludes();
         SaveExcludedNicks();
-        PutModule("All settings reset to defaults: before=8, after=8, max_events=100, max_event_lines=100, max_event_age=disabled, require_ignore_drop=auto, all exclusions (channel and nick/mask) cleared.");
+        PutModule(CString("All settings reset to defaults: ") + DefaultsSummary() + ".");
         PutModule("Pending/open events were not affected. Use ClearPending to discard them.");
         PutModule(CString("The journal setting was left unchanged (currently ") + (m_journal_enabled ? "on" : "off") +
                   "), so Reset never re-enables writing highlight context to disk. Change it with the journal=on/off load argument.");
@@ -2537,14 +2909,35 @@ class CHighlightCtx : public CModule {
     void CmdCompact() {
         if (!m_journal_enabled) {
             const long long leftover = file_size_or_missing(m_journal_path);
-            if (leftover < 0) {
+            const long long leftover_tmp = file_size_or_missing(JournalTmpPath());
+            if (leftover < 0 && leftover_tmp < 0) {
                 PutModule("Journaling is disabled (journal=off) and no journal file exists; nothing to do.");
-            } else if (remove_file_and_fsync_dir(m_journal_path)) {
-                PutModule(CString("Journaling is disabled (journal=off). Removed the leftover journal file (") +
-                          CString(dec_str(leftover)) + " bytes).");
-            } else {
-                PutModule("Journaling is disabled (journal=off), but removing the leftover journal file failed.");
+                return;
             }
+            if (leftover >= 0) {
+                if (remove_file_and_fsync_dir(m_journal_path)) {
+                    PutModule(CString("Journaling is disabled (journal=off). Removed the leftover journal file (") +
+                              CString(dec_str(leftover)) + " bytes).");
+                } else {
+                    PutModule("Journaling is disabled (journal=off), but removing the leftover journal file failed.");
+                }
+            }
+            // Up to 0.14.1 a temp file left by an interrupted or failed
+            // compaction was never removed, and held a partial copy of
+            // captured message text.
+            if (leftover_tmp >= 0) {
+                if (remove_file_and_fsync_dir(JournalTmpPath())) {
+                    PutModule(CString("Journaling is disabled (journal=off). Removed the leftover temporary journal file (") +
+                              CString(dec_str(leftover_tmp)) + " bytes).");
+                } else {
+                    PutModule("Journaling is disabled (journal=off), but removing the leftover temporary journal file failed.");
+                }
+            }
+            return;
+        }
+        if (m_journal_suspended) {
+            PutModule(CString("Journal not compacted: journal writes are suspended for this session because the journal file could not be read at load (") +
+                      m_journal_suspend_reason + "). Fix the file, then reload highlightctx.");
             return;
         }
         if (CompactJournalInternal()) PutModule("Journal compacted.");
@@ -2557,6 +2950,8 @@ class CHighlightCtx : public CModule {
         ClearVolatileState();
         if (!m_journal_enabled) {
             PutModule("Cleared all open/pending highlight events. Journaling is disabled, so nothing was written to disk.");
+        } else if (m_journal_suspended) {
+            PutModule("Cleared all open/pending highlight events. Journal writes are suspended for this session, so nothing was written to disk.");
         } else if (CompactJournalInternal()) {
             PutModule("Cleared all open/pending highlight events and compacted the journal.");
         } else {

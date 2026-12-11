@@ -227,13 +227,16 @@ def install(ns):
             check(scn, "baseline: starts with the wrapped value", b["started"], repr(b))
 
     def num_version_marker():
-        """The module reports 0.14.1."""
+        """The module reports 0.14.1 or later, the release that introduced
+        strict numeric parsing. (dur_version_marker pins the current release.)"""
         scn = "num_version_marker"
         z = mk(scn, V090)
         c = z.client()
         out = run(c, "Version") + [b for (t, b) in c.attach_lines if b.startswith("Version: ")]
         c.quit(); finish(z)
-        check(scn, "Version reports 0.14.1", any(re.search(r"highlightctx 0\.14\.1\b", b) for b in out), repr(out))
+        vers = [tuple(int(x) for x in m.group(1).split(".")) for b in out
+                for m in [re.search(r"highlightctx (\d+\.\d+\.\d+)", b)] if m]
+        check(scn, "Version reports 0.14.1 or later", bool(vers) and vers[0] >= (0, 14, 1), repr(out))
 
     ns["NUMERIC"] = [num_wrapping_rejected, num_delexclude_index, num_boundaries, num_natural_size_note,
                      num_load_args, num_conf_load_arg, num_version_marker]

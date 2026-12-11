@@ -466,7 +466,7 @@ def install(ns):
 
     def idc_version_marker():
         """The module reports 0.14.0 or later, the release that introduced
-        this behaviour. (num_version_marker pins the current release.)"""
+        this behaviour. (dur_version_marker pins the current release.)"""
         scn = "idc_version_marker"
         z = mkz(scn, V090, ["highlightctx"])
         c = z.client()
